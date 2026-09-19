@@ -1,0 +1,5 @@
+# The checkpoint is downloaded during `docker build` now, not copied from disk.
+checkpoints/
+**/__pycache__/
+**/*.pyc
+.env
