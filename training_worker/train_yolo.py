@@ -1,0 +1,440 @@
+"""One-shot YOLO fine-tuning worker.
+
+Invoked by ``training_service.py`` as:
+
+    python training_worker.py <train_request_json> <result_json> <log_jsonl>
+
+The request JSON carries the exported dataset dir, the destination models dir,
+the base model id, epochs and batch size. The worker fine-tunes the base model
+with ultralytics, streams throttled batch and epoch progress to the log file,
+and writes the final result (status + best-weights path + metrics) to the
+result file.
+
+Log lines are JSONL records of the shape
+``{timestamp, run_id, level, source, message, percent?}`` — the API tails this
+file and forwards each line to the client's terminal/progress bar.
+"""
+
+import json
+import os
+import shutil
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+MAX_DATALOADER_WORKERS = 4
+SHARED_MEMORY_PER_WORKER = 1024 * 1024 * 1024
+
+
+def _log(log_file: Path, run_id: str, message: str, level: str = "info",
+         percent: float | None = None, curated: bool = False) -> None:
+    """Append one JSONL record to the run's log file.
+
+    ``curated`` marks the human-readable, high-level lines that the API is
+    allowed to forward to its console and the client terminal. The key is
+    omitted when ``curated`` is false so older readers keep working.
+    """
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "run_id": run_id,
+        "level": level,
+        "source": "sam2-training-worker",
+        "message": message.rstrip("\r\n"),
+    }
+    if percent is not None:
+        record["percent"] = round(float(percent), 2)
+    if curated:
+        record["curated"] = True
+    with log_file.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(record) + "\n")
+        stream.flush()
+    print(json.dumps(record), flush=True)
+
+
+def _metric_value(metrics, *keys: str) -> float | None:
+    for key in keys:
+        value = metrics.get(key) if hasattr(metrics, "get") else None
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _as_float(value) -> float | None:
+    if hasattr(value, "detach"):
+        value = value.detach()
+    if hasattr(value, "cpu"):
+        value = value.cpu()
+    if hasattr(value, "item"):
+        value = value.item()
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _training_losses(trainer) -> dict[str, float]:
+    values = getattr(trainer, "tloss", None)
+    names = getattr(trainer, "loss_names", None)
+    if values is None or names is None:
+        return {}
+    try:
+        values = values.tolist() if hasattr(values, "tolist") else list(values)
+        names = list(names)
+    except TypeError:
+        return {}
+    return {
+        str(name): value
+        for name, raw_value in zip(names, values)
+        if (value := _as_float(raw_value)) is not None
+    }
+
+
+def _learning_rates(trainer) -> dict[str, float]:
+    rates = getattr(trainer, "lr", None)
+    if isinstance(rates, dict):
+        return {
+            str(name): value
+            for name, raw_value in rates.items()
+            if (value := _as_float(raw_value)) is not None
+        }
+    optimizer = getattr(trainer, "optimizer", None)
+    groups = getattr(optimizer, "param_groups", [])
+    return {
+        f"lr/pg{index}": value
+        for index, group in enumerate(groups)
+        if (value := _as_float(group.get("lr"))) is not None
+    }
+
+
+def _dataset_summary(data_dir: Path) -> tuple[dict[str, int], int]:
+    split_images = {
+        split: sum(
+            1
+            for path in (data_dir / "images" / split).rglob("*")
+            if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+        )
+        for split in ("train", "val")
+    }
+    class_ids: set[int] = set()
+    labels_dir = data_dir / "labels"
+    for label_file in labels_dir.rglob("*.txt") if labels_dir.is_dir() else ():
+        for line in label_file.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            try:
+                class_ids.add(int(parts[0]))
+            except ValueError:
+                continue
+    return split_images, len(class_ids)
+
+
+def _select_dataloader_workers(cpu_count: int | None, shared_memory_bytes: int) -> int:
+    cpu_limit = max(0, (cpu_count or 1) - 1)
+    memory_limit = max(0, shared_memory_bytes // SHARED_MEMORY_PER_WORKER)
+    return min(MAX_DATALOADER_WORKERS, cpu_limit, memory_limit)
+
+
+def main() -> None:
+    if len(sys.argv) != 4:
+        print(
+            "Usage: python training_worker.py <train_request_json> <result_json> <log_jsonl>",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    request_path, result_path, log_path = (Path(p) for p in sys.argv[1:4])
+    request = json.loads(request_path.read_text(encoding="utf-8"))
+    run_id = request["run_id"]
+    data_dir = Path(request["data_dir"])
+    model_dir = Path(request["model_dir"])
+    model_id = request.get("modelId", "yolov8n")
+    task_type = request.get("task", "detect")
+    epochs = int(request.get("epochs", 50))
+    batch = int(request.get("batchSize", 16))
+    image_size = int(request.get("imgsz", 640))
+
+    log_file = log_path
+    log_file.unlink(missing_ok=True)
+    _log(log_file, run_id, "Training worker starting.", curated=True)
+
+    result_file = Path(result_path)
+
+    def finish(status: str, model_path: str | None = None, error: str | None = None,
+               metrics: dict | None = None) -> None:
+        payload: dict = {
+            "status": status,
+            "returncode": 0 if status == "completed" else 1,
+            "modelPath": model_path,
+        }
+        if metrics:
+            payload["metrics"] = metrics
+        if error:
+            payload["error"] = error
+        temporary_file = result_file.with_name(f"{result_file.name}.tmp")
+        temporary_file.write_text(json.dumps(payload), encoding="utf-8")
+        temporary_file.replace(result_file)
+
+    try:
+        if not data_dir.is_dir():
+            raise FileNotFoundError(f"Exported dataset dir not found: {data_dir}")
+        data_yaml = data_dir / "data.yaml"
+        if not data_yaml.is_file():
+            raise FileNotFoundError(f"Dataset has no data.yaml: {data_yaml}")
+        _log(log_file, run_id, f"Preparing training dataset from '{data_yaml}'.", curated=True)
+        split_images, class_count = _dataset_summary(data_dir)
+        _log(
+            log_file,
+            run_id,
+            "Validated dataset: "
+            f"{split_images['train']} training images, {split_images['val']} validation images, "
+            f"{class_count} labeled classes.",
+            curated=True,
+        )
+
+        model_dir.mkdir(parents=True, exist_ok=True)
+
+        import torch
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        try:
+            shared_memory_bytes = shutil.disk_usage("/dev/shm").total
+        except OSError:
+            shared_memory_bytes = 0
+        workers = _select_dataloader_workers(os.cpu_count(), shared_memory_bytes)
+        amp = device == "cuda"
+        _log(log_file, run_id, f"Device: {device}", curated=True)
+        _log(
+            log_file,
+            run_id,
+            f"Shared memory: {shared_memory_bytes / (1024 ** 3):.1f} GiB; "
+            f"data-loader workers: {workers}.",
+            curated=True,
+        )
+        if device == "cuda":
+            _log(log_file, run_id, f"GPU: {torch.cuda.get_device_name(0)}", curated=True)
+        _log(
+            log_file,
+            run_id,
+            f"Training settings: epochs={epochs}, image size={image_size}, batch={batch}, "
+            f"workers={workers}, pretrained=True, mixed precision={amp}, optimizer=auto.",
+            curated=True,
+        )
+
+        if task_type not in {"detect", "obb"}:
+            raise ValueError(f"Unsupported YOLO task type: {task_type}")
+        weights_name = f"{model_id}-obb.pt" if task_type == "obb" else f"{model_id}.pt"
+        _log(log_file, run_id, f"Loading base model '{weights_name}'…", curated=True)
+        from ultralytics import YOLO
+        model = YOLO(weights_name, task=task_type)
+        _log(log_file, run_id, f"Loaded {task_type.upper()} base model '{weights_name}'.", curated=True)
+
+        # Ultralytics emits fit-epoch callbacks after validation metrics update.
+        total_epochs = epochs
+        epoch_state = {"done": 0}
+        progress_state = {"epoch_started": time.monotonic(), "last_batch_log": 0}
+        final_metrics: dict[str, float] = {}
+
+        def on_fit_epoch_end(trainer) -> None:
+            completed = max(epoch_state["done"] + 1, int(getattr(trainer, "epoch", -1)) + 1)
+            epoch_state["done"] = completed
+            actual_total = max(1, int(getattr(trainer, "epochs", total_epochs)))
+            percent = 100.0 * min(completed, actual_total) / actual_total
+            metrics = getattr(trainer, "metrics", {}) or {}
+            epoch_details: dict[str, float] = {}
+            aliases = {
+                "precision": ("metrics/precision(B)",),
+                "recall": ("metrics/recall(B)",),
+                "mAP50": ("metrics/mAP50(B)",),
+                "mAP50-95": ("metrics/mAP50-95(B)",),
+                "val box loss": ("val/box_loss",),
+                "val cls loss": ("val/cls_loss",),
+                "val dfl loss": ("val/dfl_loss",),
+            }
+            for label, keys in aliases.items():
+                value = _metric_value(metrics, *keys)
+                if value is not None:
+                    epoch_details[label] = value
+            for name, value in _training_losses(trainer).items():
+                epoch_details[f"train {name}"] = value
+            for name in ("precision", "recall", "mAP50", "mAP50-95"):
+                if name in epoch_details:
+                    final_metrics[f"val_{name.replace('-', '_')}"] = epoch_details[name]
+            epoch_details.update(_learning_rates(trainer))
+            elapsed = time.monotonic() - progress_state["epoch_started"]
+            detail_text = ", ".join(
+                f"{name} {value:.4f}" for name, value in epoch_details.items()
+            )
+            suffix = f" — {detail_text}" if detail_text else ""
+            _log(
+                log_file, run_id,
+                f"Epoch {min(completed, actual_total)}/{actual_total} completed in "
+                f"{elapsed:.1f}s{suffix}",
+                percent=percent,
+                curated=True,
+            )
+
+        def on_train_epoch_start(trainer) -> None:
+            epoch = int(getattr(trainer, "epoch", epoch_state["done"]))
+            actual_total = max(1, int(getattr(trainer, "epochs", total_epochs)))
+            progress_state["epoch_started"] = time.monotonic()
+            progress_state["last_batch_log"] = 0
+            _log(
+                log_file,
+                run_id,
+                f"Epoch {epoch + 1}/{actual_total}: training batches started "
+                f"({getattr(trainer, 'nb', 'unknown')} batches).",
+                curated=True,
+            )
+
+        def on_train_batch_end(trainer) -> None:
+            batch_index = int(getattr(trainer, "batch_i", -1)) + 1
+            batch_count = int(getattr(trainer, "nb", 0) or 0)
+            if batch_index <= 0 or batch_count <= 0:
+                return
+            interval = max(1, (batch_count + 9) // 10)
+            now = time.monotonic()
+            if batch_index != batch_count and batch_index % interval and now - progress_state["last_batch_log"] < 10:
+                return
+            progress_state["last_batch_log"] = now
+            epoch = int(getattr(trainer, "epoch", epoch_state["done"]))
+            actual_total = max(1, int(getattr(trainer, "epochs", total_epochs)))
+            percent = 100.0 * (epoch + min(batch_index / batch_count, 1.0)) / actual_total
+            losses = _training_losses(trainer)
+            loss_text = ", ".join(f"{name} {value:.4f}" for name, value in losses.items())
+            elapsed = now - progress_state["epoch_started"]
+            suffix = f"; {loss_text}" if loss_text else ""
+            _log(
+                log_file,
+                run_id,
+                f"Epoch {epoch + 1}/{actual_total}: batch {batch_index}/{batch_count} "
+                f"({100.0 * batch_index / batch_count:.0f}%), {elapsed:.1f}s elapsed{suffix}",
+                percent=percent,
+                curated=True,
+            )
+
+        def on_train_start(trainer) -> None:
+            _log(
+                log_file,
+                run_id,
+                f"Ultralytics training initialized: {getattr(trainer, 'nb', 'unknown')} "
+                f"batches per epoch, {getattr(trainer, 'epochs', total_epochs)} epochs.",
+                curated=True,
+            )
+
+        def on_val_start(trainer) -> None:  # noqa: ARG001
+            completed = epoch_state["done"] + 1
+            _log(
+                log_file,
+                run_id,
+                f"Epoch {completed}/{total_epochs}: validation started.",
+                curated=True,
+            )
+
+        def on_val_end(trainer) -> None:  # noqa: ARG001
+            completed = epoch_state["done"] + 1
+            _log(
+                log_file,
+                run_id,
+                f"Epoch {completed}/{total_epochs}: validation completed.",
+                curated=True,
+            )
+
+        def on_model_save(trainer) -> None:
+            save_dir = getattr(trainer, "save_dir", None)
+            checkpoint = Path(save_dir) / "weights" / "last.pt" if save_dir else None
+            if checkpoint and checkpoint.is_file():
+                _log(
+                    log_file,
+                    run_id,
+                    f"Checkpoint saved after epoch {int(getattr(trainer, 'epoch', 0)) + 1}: "
+                    f"{checkpoint}",
+                    curated=True,
+                )
+
+        model.add_callback("on_fit_epoch_end", on_fit_epoch_end)
+        model.add_callback("on_train_epoch_start", on_train_epoch_start)
+        model.add_callback("on_train_batch_end", on_train_batch_end)
+        model.add_callback("on_train_start", on_train_start)
+        model.add_callback("on_val_start", on_val_start)
+        model.add_callback("on_val_end", on_val_end)
+        model.add_callback("on_model_save", on_model_save)
+
+        _log(
+            log_file, run_id,
+            f"Starting {task_type.upper()} training: {weights_name}, {epochs} epochs, batch {batch}.",
+            curated=True,
+        )
+        results = model.train(
+            data=str(data_yaml),
+            epochs=epochs,
+            imgsz=image_size,
+            batch=batch,
+            project=str(model_dir),
+            name=run_id,
+            exist_ok=True,
+            pretrained=True,
+            device=device,
+            workers=workers,
+            optimizer="auto",
+            amp=amp,
+            verbose=False,
+            save=True,
+        )
+
+        _log(log_file, run_id, "Training epochs finished; locating the best checkpoint.", curated=True)
+        # Locate the best weights.
+        best_pt: Path | None = None
+        save_dir = getattr(results, "save_dir", None)
+        if save_dir:
+            candidate = Path(save_dir) / "weights" / "best.pt"
+            if candidate.is_file():
+                best_pt = candidate
+        if best_pt is None:
+            fallback = model_dir / run_id / "weights" / "best.pt"
+            if fallback.is_file():
+                best_pt = fallback
+        if best_pt is None:
+            raise RuntimeError("Training finished but no best.pt weights were produced")
+
+        # Copy best weights to a stable path so the API can report one location.
+        stable = model_dir / "best.pt"
+        shutil.copy2(best_pt, stable)
+        _log(log_file, run_id, f"Best checkpoint saved to '{stable}'.", curated=True)
+
+        metrics = dict(final_metrics)
+        map50 = _metric_value(results, "metrics/mAP50(B)")
+        map5095 = _metric_value(results, "metrics/mAP50-95(B)")
+        if map50 is not None:
+            metrics["val_mAP50"] = map50
+        if map5095 is not None:
+            metrics["val_mAP50_95"] = map5095
+        metric_summary = ", ".join(f"{name}={value:.4f}" for name, value in metrics.items())
+        save_dir = Path(save_dir) if save_dir else model_dir / run_id
+        completion = (
+            f"Training completed. Results saved to: {save_dir}. "
+            f"Best weights: {stable}"
+        )
+        if metric_summary:
+            completion += f" ({metric_summary})"
+        _log(log_file, run_id, completion,
+             percent=100.0, curated=True)
+        finish("completed", model_path=str(stable), metrics=metrics)
+        _log(log_file, run_id, f"Worker finished successfully for run {run_id}.",
+             curated=True)
+    except Exception as exc:  # noqa: BLE001 - any failure is a FAILED result
+        message = (
+            f"Training aborted: {exc}"
+            if isinstance(exc, FileNotFoundError)
+            else f"Training failed: {exc}"
+        )
+        _log(log_file, run_id, message, level="error", curated=True)
+        finish("failed", error=str(exc))
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
