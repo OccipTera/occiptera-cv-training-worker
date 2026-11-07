@@ -4,11 +4,9 @@ Invoked by ``training_service.py`` as:
 
     python training_worker.py <train_request_json> <result_json> <log_jsonl>
 
-The request JSON carries the exported dataset dir, the destination models dir,
-the base model id, epochs and batch size. The worker fine-tunes the base model
-with ultralytics, streams throttled batch and epoch progress to the log file,
-and writes the final result (status + best-weights path + metrics) to the
-result file.
+The request JSON carries Blob input/output keys, the base model id, epochs and
+batch size. The worker stages input data and publishes the best weights
+directly to Blob Storage; local files are disposable scratch only.
 
 Log lines are JSONL records of the shape
 ``{timestamp, run_id, level, source, message, percent?}`` — the API tails this
@@ -150,8 +148,6 @@ def main() -> None:
     request_path, result_path, log_path = (Path(p) for p in sys.argv[1:4])
     request = json.loads(request_path.read_text(encoding="utf-8"))
     run_id = request["run_id"]
-    data_dir = Path(request["data_dir"])
-    model_dir = Path(request["model_dir"])
     model_id = request.get("modelId", "yolov8n")
     task_type = request.get("task", "detect")
     epochs = int(request.get("epochs", 50))
@@ -179,7 +175,33 @@ def main() -> None:
         temporary_file.write_text(json.dumps(payload), encoding="utf-8")
         temporary_file.replace(result_file)
 
+    scratch_dir: Path | None = None
+    data_dir: Path | None = None
+    model_dir: Path | None = None
     try:
+        from sam2_api.blob import StagingArea, build_blob_client, keys
+        from sam2_api.config import load_settings
+
+        settings = load_settings()
+        if not run_id.startswith("train-") or "/" in run_id or "\\" in run_id or ".." in run_id:
+            raise ValueError("Invalid training run id")
+        input_prefix = keys.training_key(run_id, "input/")
+        artifact_key = keys.training_key(run_id, "models/best.pt")
+        if request.get("data_prefix") != input_prefix:
+            raise ValueError("Training input prefix does not match the run id")
+        if request.get("artifact_key") != artifact_key:
+            raise ValueError("Training artifact key does not match the run id")
+        container = str(request["data_container"])
+        if request.get("artifact_container") != container:
+            raise ValueError("Training input and output containers must match")
+
+        scratch_dir = Path(settings.upload_dir) / "training" / run_id
+        data_dir = scratch_dir / "data"
+        model_dir = scratch_dir / "models"
+        staging = StagingArea(build_blob_client(settings), settings)
+        staged_count = staging.stage_prefix(container, input_prefix, data_dir)
+        if staged_count == 0:
+            raise FileNotFoundError(f"No training data found at {container}/{input_prefix}")
         if not data_dir.is_dir():
             raise FileNotFoundError(f"Exported dataset dir not found: {data_dir}")
         data_yaml = data_dir / "data.yaml"
@@ -403,7 +425,9 @@ def main() -> None:
         # Copy best weights to a stable path so the API can report one location.
         stable = model_dir / "best.pt"
         shutil.copy2(best_pt, stable)
-        _log(log_file, run_id, f"Best checkpoint saved to '{stable}'.", curated=True)
+        staging.publish_file(container, artifact_key, stable)
+        model_reference = f"blob://{container}/{artifact_key}"
+        _log(log_file, run_id, f"Best checkpoint published to '{model_reference}'.", curated=True)
 
         metrics = dict(final_metrics)
         map50 = _metric_value(results, "metrics/mAP50(B)")
@@ -416,13 +440,13 @@ def main() -> None:
         save_dir = Path(save_dir) if save_dir else model_dir / run_id
         completion = (
             f"Training completed. Results saved to: {save_dir}. "
-            f"Best weights: {stable}"
+            f"Best weights: {model_reference}"
         )
         if metric_summary:
             completion += f" ({metric_summary})"
         _log(log_file, run_id, completion,
              percent=100.0, curated=True)
-        finish("completed", model_path=str(stable), metrics=metrics)
+        finish("completed", model_path=model_reference, metrics=metrics)
         _log(log_file, run_id, f"Worker finished successfully for run {run_id}.",
              curated=True)
     except Exception as exc:  # noqa: BLE001 - any failure is a FAILED result
@@ -434,6 +458,9 @@ def main() -> None:
         _log(log_file, run_id, message, level="error", curated=True)
         finish("failed", error=str(exc))
         sys.exit(1)
+    finally:
+        if scratch_dir is not None:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

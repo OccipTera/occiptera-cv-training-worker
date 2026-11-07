@@ -46,6 +46,9 @@ RUN python -c "from ultralytics import YOLO; [YOLO(f'{m}{suffix}.pt', task='obb'
 
 COPY workers/training_worker.py /opt/workers/training_worker.py
 COPY training_service.py /opt/training_service.py
+COPY sam2_api/blob/ /opt/sam2_api/blob/
+COPY sam2_api/config/__init__.py /opt/sam2_api/config/__init__.py
+COPY sam2_api/config/settings.json /opt/sam2_api/config/settings.json
 
 RUN mkdir -p /opt/tracking_jobs
 
