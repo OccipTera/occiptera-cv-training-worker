@@ -45,7 +45,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 RUN python -c "from ultralytics import YOLO; [YOLO(f'{m}{suffix}.pt', task='obb' if suffix else 'detect') for m in ('yolov8n','yolov8s','yolov8m','yolo26n','yolo26s','yolo26m') for suffix in ('', '-obb')]"
 
 COPY workers/training_worker.py /opt/workers/training_worker.py
-COPY training_service.py /opt/training_service.py
+COPY workers/services/training_service.py /opt/workers/services/training_service.py
 COPY sam2_api/blob/ /opt/sam2_api/blob/
 COPY sam2_api/config/__init__.py /opt/sam2_api/config/__init__.py
 COPY sam2_api/config/settings.json /opt/sam2_api/config/settings.json
@@ -53,4 +53,4 @@ COPY sam2_api/config/settings.json /opt/sam2_api/config/settings.json
 RUN mkdir -p /opt/tracking_jobs
 
 WORKDIR /opt
-CMD ["python", "training_service.py"]
+CMD ["python", "workers/services/training_service.py"]
