@@ -1,0 +1,200 @@
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from training_worker import _select_dataloader_workers, main
+
+
+def test_worker_preserves_training_options_and_emits_migrated_logs(
+    tmp_path, monkeypatch, capsys, fake_container
+):
+    from sam2_api.blob import keys
+
+    data_dir = tmp_path / "dataset"
+    for split in ("train", "val"):
+        (data_dir / "images" / split).mkdir(parents=True)
+        (data_dir / "labels" / split).mkdir(parents=True)
+        (data_dir / "images" / split / "frame.jpg").write_bytes(b"image")
+        (data_dir / "labels" / split / "frame.txt").write_text("0 0.5 0.5 0.2 0.2\n")
+    (data_dir / "data.yaml").write_text("path: .\ntrain: images/train\nval: images/val\n")
+
+    container = fake_container
+    settings = container.settings
+    monkeypatch.setattr(
+        "sam2_api.blob.build_blob_client", lambda _: container.blob_client
+    )
+    run_id = "train-worker-test"
+    input_prefix = keys.training_key(run_id, "input/")
+    artifact_key = keys.training_key(run_id, "models/best.pt")
+    container.staging.publish_directory(
+        settings.blob.training_container, input_prefix, data_dir
+    )
+    expected_data_dir = Path(settings.upload_dir) / "training" / run_id / "data"
+    request_file = tmp_path / "request.json"
+    result_file = tmp_path / "result.json"
+    log_file = tmp_path / "worker.jsonl"
+    request_file.write_text(json.dumps({
+        "run_id": run_id,
+        "data_container": settings.blob.training_container,
+        "data_prefix": input_prefix,
+        "artifact_container": settings.blob.training_container,
+        "artifact_key": artifact_key,
+        "modelId": "yolo26n",
+        "task": "detect",
+        "epochs": 2,
+        "batchSize": 4,
+        "imgsz": 960,
+    }))
+
+    recorded = {}
+
+    class FakeModel:
+        def __init__(self, weights, task):
+            recorded["weights"] = weights
+            recorded["task"] = task
+            self.callbacks = {}
+
+        def add_callback(self, name, callback):
+            self.callbacks[name] = callback
+
+        def train(self, **kwargs):
+            recorded["train_options"] = kwargs
+            save_dir = Path(kwargs["project"]) / kwargs["name"]
+            weights_dir = save_dir / "weights"
+            weights_dir.mkdir(parents=True)
+            (weights_dir / "best.pt").write_bytes(b"weights")
+            trainer = SimpleNamespace(
+                epoch=0,
+                epochs=2,
+                nb=2,
+                batch_i=0,
+                tloss=[0.123, 0.456, 0.789],
+                loss_names=["box_loss", "cls_loss", "dfl_loss"],
+                lr={"lr/pg0": 0.001, "lr/pg1": 0.002},
+                metrics={
+                    "metrics/precision(B)": 0.8,
+                    "metrics/recall(B)": 0.7,
+                    "metrics/mAP50(B)": 0.75,
+                    "metrics/mAP50-95(B)": 0.5,
+                    "val/box_loss": 0.2,
+                    "val/cls_loss": 0.3,
+                    "val/dfl_loss": 0.4,
+                },
+            )
+            self.callbacks["on_train_start"](trainer)
+            self.callbacks["on_train_epoch_start"](trainer)
+            self.callbacks["on_train_batch_end"](trainer)
+            self.callbacks["on_val_start"](trainer)
+            self.callbacks["on_val_end"](trainer)
+            self.callbacks["on_fit_epoch_end"](trainer)
+            return SimpleNamespace(save_dir=save_dir)
+
+    class FakeCuda:
+        @staticmethod
+        def is_available():
+            return False
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=FakeCuda()))
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=FakeModel))
+    monkeypatch.setattr("training_worker.os.cpu_count", lambda: 16)
+    monkeypatch.setattr(
+        "training_worker.shutil.disk_usage",
+        lambda _: SimpleNamespace(total=8 * 1024 ** 3),
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "training_worker.py", str(request_file), str(result_file), str(log_file)
+    ])
+
+    main()
+    console_output = capsys.readouterr().out
+
+    options = recorded["train_options"]
+    assert recorded["weights"] == "yolo26n.pt"
+    assert options["imgsz"] == 960
+    assert options["pretrained"] is True
+    assert options["epochs"] == 2
+    assert options["batch"] == 4
+    assert options["workers"] == 4
+    result = json.loads(result_file.read_text())
+    assert result["status"] == "completed"
+    assert result["modelPath"] == (
+        f"blob://{settings.blob.training_container}/{artifact_key}"
+    )
+    assert container.blob_client.download_bytes(
+        settings.blob.training_container, artifact_key
+    ) == b"weights"
+    assert not expected_data_dir.exists()
+    assert result["metrics"] == {
+        "val_precision": 0.8,
+        "val_recall": 0.7,
+        "val_mAP50": 0.75,
+        "val_mAP50_95": 0.5,
+    }
+
+    records = [json.loads(line) for line in log_file.read_text().splitlines()]
+    messages = [record["message"] for record in records]
+    assert any("1 training images, 1 validation images, 1 labeled classes" in item for item in messages)
+    assert any("pretrained=True" in item and "image size=960" in item for item in messages)
+    assert any("Epoch 1/2: batch 1/2" in item and "box_loss 0.1230" in item for item in messages)
+    assert any("Epoch 1/2 completed in" in item and "val box loss 0.2000" in item for item in messages)
+    assert any("precision 0.8000" in item and "lr/pg0 0.0010" in item for item in messages)
+    assert any("Training completed. Results saved to:" in item for item in messages)
+    assert all(record.get("curated") is True for record in records)
+    assert '"message": "Epoch 1/2: batch 1/2' in console_output
+
+
+def test_worker_preserves_aborted_message_for_missing_dataset(
+    tmp_path, monkeypatch, fake_container
+):
+    from sam2_api.blob import keys
+
+    container = fake_container
+    settings = container.settings
+    monkeypatch.setattr(
+        "sam2_api.blob.build_blob_client", lambda _: container.blob_client
+    )
+    run_id = "train-worker-missing-dataset"
+    input_prefix = keys.training_key(run_id, "input/")
+    artifact_key = keys.training_key(run_id, "models/best.pt")
+    request_file = tmp_path / "request.json"
+    result_file = tmp_path / "result.json"
+    log_file = tmp_path / "worker.jsonl"
+    request_file.write_text(json.dumps({
+        "run_id": run_id,
+        "data_container": settings.blob.training_container,
+        "data_prefix": input_prefix,
+        "artifact_container": settings.blob.training_container,
+        "artifact_key": artifact_key,
+    }))
+    monkeypatch.setattr(sys, "argv", [
+        "training_worker.py", str(request_file), str(result_file), str(log_file)
+    ])
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    records = [json.loads(line) for line in log_file.read_text().splitlines()]
+    assert exc.value.code == 1
+    assert any(
+        record["message"].startswith("Training aborted: No training data found at")
+        for record in records
+    )
+    assert json.loads(result_file.read_text())["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("cpu_count", "shared_memory_bytes", "expected"),
+    [
+        (16, 64 * 1024 ** 2, 0),
+        (16, 2 * 1024 ** 3, 2),
+        (3, 8 * 1024 ** 3, 2),
+        (16, 8 * 1024 ** 3, 4),
+    ],
+)
+def test_dataloader_workers_respect_cpu_and_shared_memory(
+    cpu_count, shared_memory_bytes, expected
+):
+    assert _select_dataloader_workers(cpu_count, shared_memory_bytes) == expected
