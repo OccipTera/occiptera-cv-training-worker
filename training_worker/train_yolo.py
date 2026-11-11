@@ -37,7 +37,7 @@ def _log(log_file: Path, run_id: str, message: str, level: str = "info",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "run_id": run_id,
         "level": level,
-        "source": "sam2-training-worker",
+        "source": "training-worker",
         "message": message.rstrip("\r\n"),
     }
     if percent is not None:
@@ -179,8 +179,8 @@ def main() -> None:
     data_dir: Path | None = None
     model_dir: Path | None = None
     try:
-        from sam2_api.blob import StagingArea, build_blob_client, keys
-        from sam2_api.config import load_settings
+        from tracking_api.blob import StagingArea, build_blob_client, keys
+        from tracking_api.config import load_settings
 
         settings = load_settings()
         if not run_id.startswith("train-") or "/" in run_id or "\\" in run_id or ".." in run_id:
