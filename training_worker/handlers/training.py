@@ -1,0 +1,140 @@
+"""Training handler for the queue runner (plan 03).
+
+Runs ``training_worker.py`` (Ultralytics YOLO fine-tune) as a child process,
+exactly as the legacy poller did, but with private scratch files and the
+:class:`RunContext` for progress, epoch metrics and cancellation. The script
+already reads its dataset from blob and publishes ``best.pt`` itself, so the
+handler only supervises it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from foundry_api.errors import classify_training_error
+from foundry_api.training_metrics import parse_epoch_metrics
+from workers.runner import Cancelled, NonRetryable, RunContext
+from workers.services import training_service as legacy
+
+KILL_GRACE_SECONDS = 15
+POLL_SECONDS = 1.0
+MAX_METRIC_POINTS = 1000
+
+_EPOCH_COMPLETED = re.compile(r"Epoch\s+(\d+)\s*/\s*(\d+)\s+completed", re.IGNORECASE)
+
+
+def run_training(ctx: RunContext) -> dict:
+    request = dict(ctx.request)
+    run_id = str(request["run_id"])
+    tenant_id = request.get("tenant_id")
+
+    with tempfile.TemporaryDirectory(prefix=f"train-{run_id}-") as scratch:
+        scratch_dir = Path(scratch)
+        request_file = scratch_dir / "request.json"
+        result_file = scratch_dir / "result.json"
+        log_file = scratch_dir / "worker.log.jsonl"
+        request_file.write_text(json.dumps(request), encoding="utf-8")
+
+        ctx.report("training", 0.0)
+        ctx.check_cancel()
+        process = subprocess.Popen(
+            [sys.executable, str(legacy.WORKER_SCRIPT), str(request_file), str(result_file), str(log_file)],
+            start_new_session=os.name != "nt",
+        )
+        tail_state = {"offset": 0, "seq": 0}
+        metrics: list[dict] = []
+        percent = 0.0
+        try:
+            while process.poll() is None:
+                if ctx.cancelled:
+                    legacy._terminate_worker(process)
+                    raise Cancelled()
+                percent = _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent)
+                time.sleep(POLL_SECONDS)
+            _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent)
+        finally:
+            if process.poll() is None:
+                _kill(process)
+
+        if ctx.cancelled:
+            raise Cancelled()
+        result = _read_result(result_file)
+        status = result.get("status")
+        if status == "cancelled":
+            raise Cancelled()
+        if status == "completed" or (status is None and process.returncode == 0):
+            return {
+                "modelPath": result.get("modelPath"),
+                "metrics": metrics,
+                "metrics_final": result.get("metrics"),
+            }
+        # The raw error may hold paths or internals: log it here, send only a
+        # categorised message to the API.
+        raw_error = str(result.get("error") or f"training worker exited with code {process.returncode}")
+        print(f"[training {run_id}] failed: {raw_error}", flush=True)
+        raise NonRetryable(classify_training_error(raw_error))
+
+
+def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent) -> float:
+    """Forward new log lines to NATS, collect epoch metrics, report progress."""
+    legacy._tail_training_log(run_id, log_file, tenant_id, tail_state)
+    # Re-read the structured records once more for progress/metrics. The tail
+    # helper advances its own offset, so track a separate one here.
+    offset = tail_state.setdefault("report_offset", 0)
+    try:
+        with log_file.open("r", encoding="utf-8") as stream:
+            stream.seek(offset)
+            for raw in stream:
+                if not raw.endswith("\n"):
+                    break
+                offset += len(raw.encode("utf-8"))
+                try:
+                    record = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                value = record.get("percent")
+                if isinstance(value, (int, float)):
+                    percent = max(percent, float(value))
+                message = str(record.get("message", ""))
+                if record.get("curated") and _EPOCH_COMPLETED.search(message):
+                    point = _epoch_metrics(message)
+                    if point and (not metrics or metrics[-1]["epoch"] != point["epoch"]):
+                        metrics.append(point)
+                        del metrics[:-MAX_METRIC_POINTS]
+        tail_state["report_offset"] = offset
+    except OSError:
+        pass
+    ctx.report("training", min(percent, 99.0), details={"metrics": metrics})
+    return percent
+
+
+def _epoch_metrics(message: str) -> dict | None:
+    # Same parser as the API (the chart shape is unchanged), without importing
+    # the API's services package.
+    return parse_epoch_metrics(message)
+
+
+def _read_result(result_file: Path) -> dict:
+    try:
+        return json.loads(result_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _kill(process: subprocess.Popen) -> None:
+    try:
+        if os.name == "nt":
+            process.kill()
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait(KILL_GRACE_SECONDS)
+    except Exception:  # noqa: BLE001 - best effort
+        pass

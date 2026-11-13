@@ -198,3 +198,23 @@ def test_dataloader_workers_respect_cpu_and_shared_memory(
     cpu_count, shared_memory_bytes, expected
 ):
     assert _select_dataloader_workers(cpu_count, shared_memory_bytes) == expected
+
+
+def test_data_yaml_is_pointed_at_the_workers_own_copy(tmp_path):
+    """The API writes its own absolute path; the worker must override it."""
+    import yaml
+
+    from workers.training_worker import _localize_data_yaml
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    data_yaml = data_dir / "data.yaml"
+    data_yaml.write_text(
+        yaml.safe_dump({"path": "C:\\Users\\someone\\training\\data", "train": "images/train",
+                        "val": "images/val", "nc": 1, "names": {0: "square"}}),
+        encoding="utf-8",
+    )
+    _localize_data_yaml(data_yaml, data_dir)
+    loaded = yaml.safe_load(data_yaml.read_text(encoding="utf-8"))
+    assert loaded["path"] == str(data_dir.resolve())
+    assert loaded["names"] == {0: "square"} and loaded["train"] == "images/train"
