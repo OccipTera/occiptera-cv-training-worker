@@ -10,3 +10,7 @@ matplotlib==3.11.1
 scipy
 azure-storage-blob==12.25.0
 azure-identity==1.25.1
+# Centralized logging pipeline (plan CENTRALIZED-LOGGING-PLAN.md §3.6): the
+# training poller publishes curated training.* events to NATS via the shared
+# common_logging client.
+nats-py==2.9.0

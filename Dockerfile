@@ -46,6 +46,10 @@ RUN python -c "from ultralytics import YOLO; [YOLO(f'{m}{suffix}.pt', task='obb'
 
 COPY workers/training_worker.py /opt/workers/training_worker.py
 COPY workers/services/training_service.py /opt/workers/services/training_service.py
+# The training poller imports the shared logging client (common_logging) to
+# publish curated training.* events to NATS (plan CENTRALIZED-LOGGING-PLAN.md
+# §3.6). It does NOT import the rest of the Tracking API.
+COPY common_logging/ /opt/common_logging/
 COPY tracking_api/blob/ /opt/tracking_api/blob/
 COPY tracking_api/config/__init__.py /opt/tracking_api/config/__init__.py
 COPY tracking_api/config/settings.json /opt/tracking_api/config/settings.json
