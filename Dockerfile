@@ -50,9 +50,9 @@ COPY workers/services/training_service.py /opt/workers/services/training_service
 # publish curated training.* events to NATS (plan CENTRALIZED-LOGGING-PLAN.md
 # §3.6). It does NOT import the rest of the Tracking API.
 COPY common_logging/ /opt/common_logging/
-COPY tracking_api/blob/ /opt/tracking_api/blob/
-COPY tracking_api/config/__init__.py /opt/tracking_api/config/__init__.py
-COPY tracking_api/config/settings.json /opt/tracking_api/config/settings.json
+COPY foundry_api/blob/ /opt/foundry_api/blob/
+COPY foundry_api/config/__init__.py /opt/foundry_api/config/__init__.py
+COPY foundry_api/config/settings.json /opt/foundry_api/config/settings.json
 
 RUN mkdir -p /opt/tracking_jobs
 

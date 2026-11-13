@@ -179,8 +179,8 @@ def main() -> None:
     data_dir: Path | None = None
     model_dir: Path | None = None
     try:
-        from tracking_api.blob import StagingArea, build_blob_client, keys
-        from tracking_api.config import load_settings
+        from foundry_api.blob import StagingArea, build_blob_client, keys
+        from foundry_api.config import load_settings
 
         settings = load_settings()
         if not run_id.startswith("train-") or "/" in run_id or "\\" in run_id or ".." in run_id:
