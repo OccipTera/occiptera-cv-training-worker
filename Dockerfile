@@ -41,20 +41,45 @@ COPY requirements_training.txt /tmp/requirements_training.txt
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-cache-dir -r /tmp/requirements_training.txt
 
-# Pre-download supported base weights so the first training run works offline.
-RUN python -c "from ultralytics import YOLO; [YOLO(f'{m}{suffix}.pt', task='obb' if suffix else 'detect') for m in ('yolov8n','yolov8s','yolov8m','yolo26n','yolo26s','yolo26m') for suffix in ('', '-obb')]"
+# Unprivileged runtime user (created early so the Ultralytics config directory
+# below can be owned by it).
+RUN useradd --uid 10001 --create-home app
 
-COPY workers/training_worker.py /opt/workers/training_worker.py
-COPY workers/services/training_service.py /opt/workers/services/training_service.py
-# The training poller imports the shared logging client (common_logging) to
-# publish curated training.* events to NATS (plan CENTRALIZED-LOGGING-PLAN.md
-# §3.6). It does NOT import the rest of the Tracking API.
-COPY common_logging/ /opt/common_logging/
-COPY foundry_api/blob/ /opt/foundry_api/blob/
-COPY foundry_api/config/__init__.py /opt/foundry_api/config/__init__.py
-COPY foundry_api/config/settings.json /opt/foundry_api/config/settings.json
+# Ultralytics keeps settings and the plotting font in this directory. It must be
+# writable by the runtime user (a root-owned directory made the first training
+# run fail), and the font is fetched now so training also works offline.
+ENV YOLO_CONFIG_DIR=/opt/ultralytics-config
+RUN mkdir -p /opt/ultralytics-config
 
-RUN mkdir -p /opt/tracking_jobs
-
+# Pre-download supported base weights INTO /opt: the worker runs with /opt as its
+# working directory and Ultralytics resolves "yolov8n.pt" relative to it, so
+# weights downloaded elsewhere were fetched again at run time.
 WORKDIR /opt
-CMD ["python", "workers/services/training_service.py"]
+RUN python -c "from ultralytics import YOLO; [YOLO(f'{m}{suffix}.pt', task='obb' if suffix else 'detect') for m in ('yolov8n','yolov8s','yolov8m','yolo26n','yolo26s','yolo26m') for suffix in ('', '-obb')]" \
+    && python -c "from ultralytics.utils.checks import check_font; check_font('Arial.ttf')" \
+    && mkdir -p /opt/weights && cp -l /opt/*.pt /opt/weights/ \
+    && chown -R app /opt/ultralytics-config
+
+COPY requirements_worker.txt /tmp/requirements_worker.txt
+RUN --mount=type=cache,target=/root/.cache/pip     pip install -r /tmp/requirements_worker.txt
+
+COPY workers/ /opt/workers/
+COPY common_logging/ /opt/common_logging/
+COPY auth_core/ /opt/auth_core/
+COPY foundry_api/ /opt/foundry_api/
+
+# /scratch holds downloaded training data and models (mount a volume there).
+# Ultralytics also creates weights/, runs/ and datasets/ under its working
+# directory (/opt), which the runtime user must be able to write.
+RUN mkdir -p /scratch /opt/tracking_jobs /opt/weights /opt/runs /opt/datasets \
+    && chown -R app /scratch /opt/tracking_jobs /opt/weights /opt/runs /opt/datasets
+ENV UPLOAD_DIR=/scratch \
+    TRACKING_JOBS_DIR=/opt/tracking_jobs \
+    WORKER_MODE=loop \
+    WORKER_QUEUES=jobs-training
+
+LABEL org.opencontainers.image.title="cv-foundry-worker-training"
+
+USER app
+WORKDIR /opt
+CMD ["python", "-m", "workers.main"]
