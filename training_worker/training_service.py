@@ -19,13 +19,14 @@ import sys
 import time
 from pathlib import Path
 
+from workers.envconfig import env_flag, jobs_dir
 from common_logging.worker_log import get_worker_publisher
 
 # This file lives in backend/workers/services/; the one-shot worker it spawns
 # is its sibling one level up in backend/workers/.
 SERVICE_DIR = Path(__file__).resolve().parent
 WORKERS_DIR = SERVICE_DIR.parent
-JOBS_DIR = Path(os.environ.get("TRACKING_JOBS_DIR", "/opt/tracking_jobs"))
+JOBS_DIR = jobs_dir()
 WORKER_SCRIPT = Path(
     os.environ.get("TRAINING_WORKER_SCRIPT", str(WORKERS_DIR / "training_worker.py"))
 )
@@ -250,7 +251,7 @@ def main() -> None:
     # disabled or unreachable, the JSONL file + API-side tail cover it.
     get_worker_publisher(
         TRAINING_LOG_SERVICE,
-        enabled=os.environ.get("LOG_NATS_ENABLED", "true").strip().lower() != "false",
+        enabled=env_flag("LOG_NATS_ENABLED", True),
     )
     _abandon_runs_from_previous_run()
 
