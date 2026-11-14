@@ -25,6 +25,20 @@ MAX_DATALOADER_WORKERS = 4
 SHARED_MEMORY_PER_WORKER = 1024 * 1024 * 1024
 
 
+def _localize_data_yaml(data_yaml: Path, data_dir: Path) -> None:
+    """Point ``data.yaml`` at this worker's copy of the dataset.
+
+    The API writes an absolute ``path`` from its own filesystem. That only
+    resolved when the API and the worker shared an identical path layout;
+    after downloading the dataset the worker must use its own directory.
+    """
+    import yaml
+
+    config = yaml.safe_load(data_yaml.read_text(encoding="utf-8")) or {}
+    config["path"] = str(data_dir.resolve())
+    data_yaml.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+
 def _log(log_file: Path, run_id: str, message: str, level: str = "info",
          percent: float | None = None, curated: bool = False) -> None:
     """Append one JSONL record to the run's log file.
@@ -207,6 +221,7 @@ def main() -> None:
         data_yaml = data_dir / "data.yaml"
         if not data_yaml.is_file():
             raise FileNotFoundError(f"Dataset has no data.yaml: {data_yaml}")
+        _localize_data_yaml(data_yaml, data_dir)
         _log(log_file, run_id, f"Preparing training dataset from '{data_yaml}'.", curated=True)
         split_images, class_count = _dataset_summary(data_dir)
         _log(
