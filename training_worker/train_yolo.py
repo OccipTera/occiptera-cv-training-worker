@@ -21,7 +21,6 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-MAX_DATALOADER_WORKERS = 4
 SHARED_MEMORY_PER_WORKER = 1024 * 1024 * 1024
 
 
@@ -182,7 +181,9 @@ def _dataset_summary(data_dir: Path) -> tuple[dict[str, int], int]:
 def _select_dataloader_workers(cpu_count: int | None, shared_memory_bytes: int) -> int:
     cpu_limit = max(0, (cpu_count or 1) - 1)
     memory_limit = max(0, shared_memory_bytes // SHARED_MEMORY_PER_WORKER)
-    return min(MAX_DATALOADER_WORKERS, cpu_limit, memory_limit)
+    from foundry_api.config.tunables import get_tunables
+
+    return min(get_tunables().training_max_dataloader_workers, cpu_limit, memory_limit)
 
 
 def main() -> None:
