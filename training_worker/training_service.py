@@ -19,7 +19,7 @@ import sys
 import time
 from pathlib import Path
 
-from workers.envconfig import env_flag, jobs_dir
+from workers.envconfig import env_str, jobs_dir
 from common_logging.worker_log import get_worker_publisher
 
 # This file lives in backend/workers/services/; the one-shot worker it spawns
@@ -27,9 +27,7 @@ from common_logging.worker_log import get_worker_publisher
 SERVICE_DIR = Path(__file__).resolve().parent
 WORKERS_DIR = SERVICE_DIR.parent
 JOBS_DIR = jobs_dir()
-WORKER_SCRIPT = Path(
-    os.environ.get("TRAINING_WORKER_SCRIPT", str(WORKERS_DIR / "training_worker.py"))
-)
+WORKER_SCRIPT = Path(env_str("TRAINING_WORKER_SCRIPT", str(WORKERS_DIR / "training_worker.py")))
 
 TRAINING_LOG_SERVICE = "training-worker"
 
@@ -257,12 +255,7 @@ def run_train(train_file: Path) -> None:
 
 def main() -> None:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    # Start the process-wide log publisher (NATS). Never raises; when
-    # disabled or unreachable, the JSONL file + API-side tail cover it.
-    get_worker_publisher(
-        TRAINING_LOG_SERVICE,
-        enabled=env_flag("LOG_NATS_ENABLED", True),
-    )
+    # Live delivery goes through the API tailing the JSONL file; there is no separate publisher to start.
     _abandon_runs_from_previous_run()
 
     def signal_handler(sig, frame):  # noqa: ARG001 - graceful shutdown
