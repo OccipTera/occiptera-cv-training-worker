@@ -39,6 +39,40 @@ def _localize_data_yaml(data_yaml: Path, data_dir: Path) -> None:
     data_yaml.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
 
+def _rebuild_images(source_video: dict, data_dir: Path, data_yaml: Path, scratch_dir: Path, blob,
+                    log_file: Path, run_id: str) -> None:
+    """Cut the annotated frames out of the source video and create the train/val split.
+
+    The API only prepares labels (it never decodes video). The video is fetched
+    pinned to the version the media check validated, used, and deleted again.
+    """
+    from foundry_api.blob.client import BlobModifiedError
+    from foundry_api.training_images import ensure_train_val_split, materialize_training_images
+
+    video_path = scratch_dir / "source-video"
+    _log(log_file, run_id, "Downloading the source video.", curated=True)
+    try:
+        blob.download(str(source_video["container"]), str(source_video["key"]), video_path,
+                      etag=source_video.get("etag") or None)
+    except BlobModifiedError as exc:
+        raise RuntimeError("The source video changed after it was checked (video.modified).") from exc
+    try:
+        _log(log_file, run_id, "Rebuilding training images from the source video.", curated=True)
+        image_count, _ = materialize_training_images(data_dir, video_path)
+        _log(log_file, run_id, f"Prepared {image_count} training images.", curated=True)
+        validation_count, independent = ensure_train_val_split(data_dir, data_yaml)
+    finally:
+        video_path.unlink(missing_ok=True)
+    if independent:
+        _log(log_file, run_id,
+             f"Created a train/validation split ({image_count - validation_count} train, "
+             f"{validation_count} validation images).", curated=True)
+    else:
+        _log(log_file, run_id,
+             "Only one labelled image is available; it is used for both training and validation, "
+             "so validation metrics will not show generalisation.", level="warn", curated=True)
+
+
 def _log(log_file: Path, run_id: str, message: str, level: str = "info",
          percent: float | None = None, curated: bool = False) -> None:
     """Append one JSONL record to the run's log file.
@@ -222,6 +256,10 @@ def main() -> None:
         if not data_yaml.is_file():
             raise FileNotFoundError(f"Dataset has no data.yaml: {data_yaml}")
         _localize_data_yaml(data_yaml, data_dir)
+        source_video = request.get("source_video")
+        if source_video:
+            _rebuild_images(source_video, data_dir, data_yaml, scratch_dir, build_blob_client(settings),
+                            log_file, run_id)
         _log(log_file, run_id, f"Preparing training dataset from '{data_yaml}'.", curated=True)
         split_images, class_count = _dataset_summary(data_dir)
         _log(
