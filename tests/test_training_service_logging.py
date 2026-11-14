@@ -44,7 +44,7 @@ def fake_worker_publisher(tmp_path, monkeypatch):
     reset_worker_publisher()
     get_worker_publisher(
         tsv.TRAINING_LOG_SERVICE,
-        transport_factory=lambda: transport,
+        sink=lambda payload: transport.published.append((f"logs.{payload['job_id']}", payload)),
     )
     yield transport
     reset_worker_publisher()
@@ -151,8 +151,8 @@ def test_tail_forwards_curated_lines_to_nats(fake_worker_publisher, tmp_path):
         (f"logs.{run_id}", "training.completed", 3),
     ]
     progress = fake_worker_publisher.published[1][1]
-    assert progress["metadata"]["epoch"] == 1
-    assert progress["metadata"]["percent"] == 50.0
+    assert progress["epoch"] == 1
+    assert progress["percent"] == 50.0
     assert all(p["tenant_id"] == "1001" for _, p in fake_worker_publisher.published)
 
     # Second tail: no duplicates (offset advanced).
