@@ -21,6 +21,7 @@ from pathlib import Path
 
 from foundry_api.errors import classify_training_error
 from foundry_api.training_metrics import parse_epoch_metrics
+from workers.events import legacy_sink
 from workers.runner import Cancelled, NonRetryable, RunContext
 from workers.services import training_service as legacy
 
@@ -32,6 +33,14 @@ _EPOCH_COMPLETED = re.compile(r"Epoch\s+(\d+)\s*/\s*(\d+)\s+completed", re.IGNOR
 
 
 def run_training(ctx: RunContext) -> dict:
+    legacy.EVENT_SINK = legacy_sink(ctx.emit, "training")
+    try:
+        return _run_training(ctx)
+    finally:
+        legacy.EVENT_SINK = None
+
+
+def _run_training(ctx: RunContext) -> dict:
     request = dict(ctx.request)
     run_id = str(request["run_id"])
     tenant_id = request.get("tenant_id")

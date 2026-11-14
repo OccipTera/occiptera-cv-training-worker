@@ -36,6 +36,9 @@ TRAINING_LOG_SERVICE = "training-worker"
 _EPOCH_HEAD_RE = re.compile(r"^Epoch\s+(\d+)\s*/\s*(\d+)")
 
 
+EVENT_SINK = None  # queue mode: see tracking_service.EVENT_SINK
+
+
 def _publish_training_event(
     run_id: str,
     level: str,
@@ -51,6 +54,13 @@ def _publish_training_event(
     Never raises — a publish failure degrades to the JSONL file (which the
     worker writes regardless) and the API-side tail (dual-run window).
     """
+    sink = EVENT_SINK
+    if sink is not None:
+        try:
+            sink(level, event, message, tenant_id, seq, metadata)
+        except Exception:  # noqa: BLE001
+            pass
+        return
     try:
         get_worker_publisher(TRAINING_LOG_SERVICE).log(
             level,

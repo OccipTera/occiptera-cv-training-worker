@@ -1,0 +1,7 @@
+# Extra packages the queue workers need on top of their GPU stacks. The worker
+# handlers import parts of the API package (config, blob access, dispatch
+# messages), which pulls in these. Versions match the ones the test suite runs on.
+starlette==1.6.0
+pydantic==2.13.5
+httpx==0.28.1
+azure-storage-queue==12.12.0
