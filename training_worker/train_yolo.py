@@ -234,10 +234,7 @@ def main() -> None:
         settings = load_settings()
         if not run_id.startswith("train-") or "/" in run_id or "\\" in run_id or ".." in run_id:
             raise ValueError("Invalid training run id")
-        input_prefix = keys.training_key(run_id, "input/")
         artifact_key = keys.training_key(run_id, "models/best.pt")
-        if request.get("data_prefix") != input_prefix:
-            raise ValueError("Training input prefix does not match the run id")
         if request.get("artifact_key") != artifact_key:
             raise ValueError("Training artifact key does not match the run id")
         container = str(request["data_container"])
@@ -245,12 +242,20 @@ def main() -> None:
             raise ValueError("Training input and output containers must match")
 
         scratch_dir = Path(settings.upload_dir) / "training" / run_id
-        data_dir = scratch_dir / "data"
         model_dir = scratch_dir / "models"
         staging = StagingArea(build_blob_client(settings), settings)
-        staged_count = staging.stage_prefix(container, input_prefix, data_dir)
-        if staged_count == 0:
-            raise FileNotFoundError(f"No training data found at {container}/{input_prefix}")
+        local_data_dir = request.get("local_data_dir")
+        if local_data_dir:
+            # The handler already prepared the dataset on this machine.
+            data_dir = Path(str(local_data_dir))
+        else:
+            input_prefix = keys.training_key(run_id, "input/")
+            if request.get("data_prefix") != input_prefix:
+                raise ValueError("Training input prefix does not match the run id")
+            data_dir = scratch_dir / "data"
+            staged_count = staging.stage_prefix(container, input_prefix, data_dir)
+            if staged_count == 0:
+                raise FileNotFoundError(f"No training data found at {container}/{input_prefix}")
         if not data_dir.is_dir():
             raise FileNotFoundError(f"Exported dataset dir not found: {data_dir}")
         data_yaml = data_dir / "data.yaml"
