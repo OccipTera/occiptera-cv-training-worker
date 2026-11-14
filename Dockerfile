@@ -71,10 +71,9 @@ COPY foundry_api/ /opt/foundry_api/
 # /scratch holds downloaded training data and models (mount a volume there).
 # Ultralytics also creates weights/, runs/ and datasets/ under its working
 # directory (/opt), which the runtime user must be able to write.
-RUN mkdir -p /scratch /opt/tracking_jobs /opt/weights /opt/runs /opt/datasets \
-    && chown -R app /scratch /opt/tracking_jobs /opt/weights /opt/runs /opt/datasets
+RUN mkdir -p /scratch /opt/weights /opt/runs /opt/datasets \
+    && chown -R app /scratch /opt/weights /opt/runs /opt/datasets
 ENV UPLOAD_DIR=/scratch \
-    TRACKING_JOBS_DIR=/opt/tracking_jobs \
     WORKER_MODE=loop \
     WORKER_QUEUES=jobs-training
 

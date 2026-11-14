@@ -15,18 +15,15 @@ import os
 import re
 import signal
 import subprocess
-import sys
-import time
 from pathlib import Path
 
-from workers.envconfig import env_str, jobs_dir
+from workers.envconfig import env_str
 from common_logging.worker_log import get_worker_publisher
 
 # This file lives in backend/workers/services/; the one-shot worker it spawns
 # is its sibling one level up in backend/workers/.
 SERVICE_DIR = Path(__file__).resolve().parent
 WORKERS_DIR = SERVICE_DIR.parent
-JOBS_DIR = jobs_dir()
 WORKER_SCRIPT = Path(env_str("TRAINING_WORKER_SCRIPT", str(WORKERS_DIR / "training_worker.py")))
 
 TRAINING_LOG_SERVICE = "training-worker"
@@ -73,25 +70,6 @@ def _publish_training_event(
         pass
 
 
-def _result_file(run_id: str) -> Path:
-    return JOBS_DIR / f"{run_id}.result.json"
-
-
-def _write_result(run_id: str, payload: dict) -> None:
-    result_file = _result_file(run_id)
-    temporary_file = result_file.with_name(f"{result_file.name}.tmp")
-    temporary_file.write_text(json.dumps(payload), encoding="utf-8")
-    temporary_file.replace(result_file)
-
-
-def _log_file(run_id: str) -> Path:
-    return JOBS_DIR / f"{run_id}.log.jsonl"
-
-
-def _stop_file(run_id: str) -> Path:
-    return JOBS_DIR / f"{run_id}.stop"
-
-
 def _terminate_worker(process: subprocess.Popen) -> None:
     if process.poll() is not None:
         return
@@ -107,19 +85,6 @@ def _terminate_worker(process: subprocess.Popen) -> None:
         else:
             os.killpg(process.pid, signal.SIGKILL)
         process.wait()
-
-
-def _abandon_runs_from_previous_run() -> None:
-    """Mark runs left by an interrupted service as terminal (no retry)."""
-    for train_file in JOBS_DIR.glob("*.train.json"):
-        run_id = train_file.name.removesuffix(".train.json")
-        _write_result(run_id, {
-            "status": "failed",
-            "returncode": 130,
-            "error": "Run abandoned after training service restart",
-        })
-        train_file.unlink(missing_ok=True)
-        (JOBS_DIR / f"{run_id}.running").unlink(missing_ok=True)
 
 
 def _map_training_line(record: dict) -> tuple[str, str, dict] | None:
@@ -199,95 +164,3 @@ def _tail_training_log(run_id: str, log_file: Path, tenant_id: str | None, state
             state["offset"] = stream.tell()
     except OSError:
         pass  # file may be mid-write or removed; retry next tick
-
-
-def run_train(train_file: Path) -> None:
-    request = json.loads(train_file.read_text(encoding="utf-8"))
-    run_id = request["run_id"]
-    result_file = _result_file(run_id)
-    log_file = _log_file(run_id)
-    log_file.unlink(missing_ok=True)
-    tenant_id = request.get("tenant_id")
-
-    try:
-        if _stop_file(run_id).exists():
-            _write_result(run_id, {
-                "status": "cancelled",
-                "returncode": 130,
-                "error": "Training stopped by user",
-            })
-            return
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                str(WORKER_SCRIPT),
-                str(train_file),
-                str(result_file),
-                str(log_file),
-            ],
-            start_new_session=os.name != "nt",
-        )
-        tail_state = {"offset": 0, "seq": 0}
-        while process.poll() is None:
-            if _stop_file(run_id).exists():
-                _terminate_worker(process)
-                _write_result(run_id, {
-                    "status": "cancelled",
-                    "returncode": 130,
-                    "error": "Training stopped by user",
-                })
-                return
-            _tail_training_log(run_id, log_file, tenant_id, tail_state)
-            time.sleep(0.5)
-        _tail_training_log(run_id, log_file, tenant_id, tail_state)
-    except Exception as exc:  # noqa: BLE001 - a crash still yields a result file
-        _write_result(run_id, {
-            "status": "failed",
-            "returncode": 1,
-            "error": f"Training worker could not be started: {exc}",
-        })
-    finally:
-        # One-shot queue entry: never leave it available for retry.
-        train_file.unlink(missing_ok=True)
-        (JOBS_DIR / f"{run_id}.running").unlink(missing_ok=True)
-        _stop_file(run_id).unlink(missing_ok=True)
-
-
-def main() -> None:
-    JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    # Live delivery goes through the API tailing the JSONL file; there is no separate publisher to start.
-    _abandon_runs_from_previous_run()
-
-    def signal_handler(sig, frame):  # noqa: ARG001 - graceful shutdown
-        print(f"Received signal {sig}, stopping training service", flush=True)
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, signal_handler)
-    signal.signal(signal.SIGINT, signal_handler)
-
-    print("Training service started; watching for *.train.json", flush=True)
-    while True:
-        for train_file in sorted(JOBS_DIR.glob("*.train.json")):
-            run_id = train_file.name.removesuffix(".train.json")
-            run_flag = JOBS_DIR / f"{run_id}.running"
-            # Claim before processing so a second loop/process can't double-run.
-            try:
-                run_flag.touch(exist_ok=False)
-            except FileExistsError:
-                continue
-            try:
-                run_train(train_file)
-            except Exception as exc:  # noqa: BLE001 - keep the loop alive
-                print(f"Training service error for {run_id}: {exc}", flush=True)
-                _write_result(run_id, {
-                    "status": "failed",
-                    "returncode": 1,
-                    "error": str(exc),
-                })
-                train_file.unlink(missing_ok=True)
-                run_flag.unlink(missing_ok=True)
-        time.sleep(1.0)
-
-
-if __name__ == "__main__":
-    main()
