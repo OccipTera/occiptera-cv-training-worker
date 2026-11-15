@@ -4,7 +4,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from training_worker import _select_dataloader_workers, main
 
 
