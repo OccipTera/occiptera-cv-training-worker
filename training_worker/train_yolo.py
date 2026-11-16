@@ -21,7 +21,6 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-MAX_DATALOADER_WORKERS = 4
 SHARED_MEMORY_PER_WORKER = 1024 * 1024 * 1024
 
 
@@ -37,6 +36,40 @@ def _localize_data_yaml(data_yaml: Path, data_dir: Path) -> None:
     config = yaml.safe_load(data_yaml.read_text(encoding="utf-8")) or {}
     config["path"] = str(data_dir.resolve())
     data_yaml.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+
+def _rebuild_images(source_video: dict, data_dir: Path, data_yaml: Path, scratch_dir: Path, blob,
+                    log_file: Path, run_id: str) -> None:
+    """Cut the annotated frames out of the source video and create the train/val split.
+
+    The API only prepares labels (it never decodes video). The video is fetched
+    pinned to the version the media check validated, used, and deleted again.
+    """
+    from foundry_api.blob.client import BlobModifiedError
+    from foundry_api.training_images import ensure_train_val_split, materialize_training_images
+
+    video_path = scratch_dir / "source-video"
+    _log(log_file, run_id, "Downloading the source video.", curated=True)
+    try:
+        blob.download(str(source_video["container"]), str(source_video["key"]), video_path,
+                      etag=source_video.get("etag") or None)
+    except BlobModifiedError as exc:
+        raise RuntimeError("The source video changed after it was checked (video.modified).") from exc
+    try:
+        _log(log_file, run_id, "Rebuilding training images from the source video.", curated=True)
+        image_count, _ = materialize_training_images(data_dir, video_path)
+        _log(log_file, run_id, f"Prepared {image_count} training images.", curated=True)
+        validation_count, independent = ensure_train_val_split(data_dir, data_yaml)
+    finally:
+        video_path.unlink(missing_ok=True)
+    if independent:
+        _log(log_file, run_id,
+             f"Created a train/validation split ({image_count - validation_count} train, "
+             f"{validation_count} validation images).", curated=True)
+    else:
+        _log(log_file, run_id,
+             "Only one labelled image is available; it is used for both training and validation, "
+             "so validation metrics will not show generalisation.", level="warn", curated=True)
 
 
 def _log(log_file: Path, run_id: str, message: str, level: str = "info",
@@ -148,7 +181,9 @@ def _dataset_summary(data_dir: Path) -> tuple[dict[str, int], int]:
 def _select_dataloader_workers(cpu_count: int | None, shared_memory_bytes: int) -> int:
     cpu_limit = max(0, (cpu_count or 1) - 1)
     memory_limit = max(0, shared_memory_bytes // SHARED_MEMORY_PER_WORKER)
-    return min(MAX_DATALOADER_WORKERS, cpu_limit, memory_limit)
+    from foundry_api.config.tunables import get_tunables
+
+    return min(get_tunables().training_max_dataloader_workers, cpu_limit, memory_limit)
 
 
 def main() -> None:
@@ -199,10 +234,7 @@ def main() -> None:
         settings = load_settings()
         if not run_id.startswith("train-") or "/" in run_id or "\\" in run_id or ".." in run_id:
             raise ValueError("Invalid training run id")
-        input_prefix = keys.training_key(run_id, "input/")
         artifact_key = keys.training_key(run_id, "models/best.pt")
-        if request.get("data_prefix") != input_prefix:
-            raise ValueError("Training input prefix does not match the run id")
         if request.get("artifact_key") != artifact_key:
             raise ValueError("Training artifact key does not match the run id")
         container = str(request["data_container"])
@@ -210,18 +242,30 @@ def main() -> None:
             raise ValueError("Training input and output containers must match")
 
         scratch_dir = Path(settings.upload_dir) / "training" / run_id
-        data_dir = scratch_dir / "data"
         model_dir = scratch_dir / "models"
         staging = StagingArea(build_blob_client(settings), settings)
-        staged_count = staging.stage_prefix(container, input_prefix, data_dir)
-        if staged_count == 0:
-            raise FileNotFoundError(f"No training data found at {container}/{input_prefix}")
+        local_data_dir = request.get("local_data_dir")
+        if local_data_dir:
+            # The handler already prepared the dataset on this machine.
+            data_dir = Path(str(local_data_dir))
+        else:
+            input_prefix = keys.training_key(run_id, "input/")
+            if request.get("data_prefix") != input_prefix:
+                raise ValueError("Training input prefix does not match the run id")
+            data_dir = scratch_dir / "data"
+            staged_count = staging.stage_prefix(container, input_prefix, data_dir)
+            if staged_count == 0:
+                raise FileNotFoundError(f"No training data found at {container}/{input_prefix}")
         if not data_dir.is_dir():
             raise FileNotFoundError(f"Exported dataset dir not found: {data_dir}")
         data_yaml = data_dir / "data.yaml"
         if not data_yaml.is_file():
             raise FileNotFoundError(f"Dataset has no data.yaml: {data_yaml}")
         _localize_data_yaml(data_yaml, data_dir)
+        source_video = request.get("source_video")
+        if source_video:
+            _rebuild_images(source_video, data_dir, data_yaml, scratch_dir, build_blob_client(settings),
+                            log_file, run_id)
         _log(log_file, run_id, f"Preparing training dataset from '{data_yaml}'.", curated=True)
         split_images, class_count = _dataset_summary(data_dir)
         _log(

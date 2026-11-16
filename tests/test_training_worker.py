@@ -4,7 +4,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from training_worker import _select_dataloader_workers, main
 
 
@@ -218,3 +217,65 @@ def test_data_yaml_is_pointed_at_the_workers_own_copy(tmp_path):
     loaded = yaml.safe_load(data_yaml.read_text(encoding="utf-8"))
     assert loaded["path"] == str(data_dir.resolve())
     assert loaded["names"] == {0: "square"} and loaded["train"] == "images/train"
+
+
+def _write_clip(path: Path, frames: int = 4) -> None:
+    import cv2
+    import numpy as np
+
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 5.0, (64, 48))
+    for i in range(frames):
+        writer.write(np.full((48, 64, 3), 40 * i, dtype=np.uint8))
+    writer.release()
+
+
+def _labelled_dataset(tmp_path: Path, frames=(0, 2)) -> tuple[Path, Path]:
+    data_dir = tmp_path / "data"
+    (data_dir / "labels").mkdir(parents=True)
+    for frame in frames:
+        (data_dir / "labels" / f"{frame:06d}.txt").write_text("0 0.5 0.5 0.2 0.2\n")
+    data_yaml = data_dir / "data.yaml"
+    data_yaml.write_text("path: .\nnames:\n  0: thing\n")
+    return data_dir, data_yaml
+
+
+def test_rebuild_images_cuts_the_labelled_frames_out_of_the_source_video(tmp_path, fake_container):
+    import training_worker as tw
+
+    blob = fake_container.blob_client
+    blob.ensure_containers(["source-videos"])
+    clip = tmp_path / "clip.mp4"
+    _write_clip(clip)
+    blob.upload_bytes(clip.read_bytes(), "source-videos", "1001/clip.mp4")
+    etag = blob.get_properties("source-videos", "1001/clip.mp4")["etag"]
+    data_dir, data_yaml = _labelled_dataset(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    tw._rebuild_images(
+        {"container": "source-videos", "key": "1001/clip.mp4", "etag": etag},
+        data_dir, data_yaml, scratch, blob, tmp_path / "log.jsonl", "train-x",
+    )
+    images = sorted(p.relative_to(data_dir).as_posix() for p in (data_dir / "images").rglob("*.jpg"))
+    assert len(images) == 2 and all(i.startswith(("images/train/", "images/val/")) for i in images)
+    assert "train: images/train" in data_yaml.read_text()
+    assert not (scratch / "source-video").exists()  # the downloaded video is not kept
+
+
+def test_rebuild_images_refuses_a_video_that_changed_after_it_was_checked(tmp_path, fake_container):
+    import training_worker as tw
+
+    blob = fake_container.blob_client
+    blob.ensure_containers(["source-videos"])
+    clip = tmp_path / "clip.mp4"
+    _write_clip(clip)
+    blob.upload_bytes(clip.read_bytes(), "source-videos", "1001/clip.mp4")
+    data_dir, data_yaml = _labelled_dataset(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    with pytest.raises(RuntimeError, match="video.modified"):
+        tw._rebuild_images(
+            {"container": "source-videos", "key": "1001/clip.mp4", "etag": "not-the-current-version"},
+            data_dir, data_yaml, scratch, blob, tmp_path / "log.jsonl", "train-x",
+        )
+    assert not (data_dir / "images").exists()

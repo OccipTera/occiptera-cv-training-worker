@@ -50,7 +50,16 @@ def _run_training(ctx: RunContext) -> dict:
         request_file = scratch_dir / "request.json"
         result_file = scratch_dir / "result.json"
         log_file = scratch_dir / "worker.log.jsonl"
+
+        ctx.report("preparing", 0.0)
+        ctx.check_cancel()
+        data_dir, label_count = prepare_training_data(request, scratch_dir, ctx)
+        request["local_data_dir"] = str(data_dir)
         request_file.write_text(json.dumps(request), encoding="utf-8")
+        ctx.emit({
+            "scope": "training", "type": "log", "level": "info", "event": "training.prepared",
+            "message": f"Prepared {label_count} labelled frames; rebuilding images from the source video.",
+        })
 
         ctx.report("training", 0.0)
         ctx.check_cancel()
@@ -90,6 +99,48 @@ def _run_training(ctx: RunContext) -> dict:
         raw_error = str(result.get("error") or f"training worker exited with code {process.returncode}")
         print(f"[training {run_id}] failed: {raw_error}", flush=True)
         raise NonRetryable(classify_training_error(raw_error))
+
+
+NO_LABELS = (
+    "The dataset has no usable labels after review overrides - every annotated frame was excluded or "
+    "had all of its objects deleted. Restore frames in Review before training."
+)
+
+
+def prepare_training_data(request: dict, scratch_dir: Path, ctx: RunContext) -> tuple[Path, int]:
+    """Build the training labels from the job's dataset (review overrides applied).
+
+    Returns the prepared directory and the number of label files. Raises
+    :class:`NonRetryable` when the job has no dataset or nothing is left to train on.
+    """
+    from foundry_api import training_prep
+    from foundry_api.blob import StagingArea, keys
+    from foundry_api.config import load_settings
+
+    settings = load_settings()
+    container = request.get("dataset_container") or settings.blob.dataset_container
+    dataset_dir = scratch_dir / "dataset"
+    staged = StagingArea(legacy_blob_client(), settings).stage_prefix(
+        container, keys.dataset_prefix(str(request["dataset_job_id"])), dataset_dir
+    )
+    if staged == 0:
+        raise NonRetryable("The job has no dataset to train on.")
+    ctx.report("preparing", 3.0)
+    ctx.check_cancel()
+    data_dir = scratch_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    label_count, _ = training_prep.copy_dataset_labels(dataset_dir, data_dir)
+    if label_count == 0:
+        raise NonRetryable(NO_LABELS)
+    training_prep.write_training_data_yaml(data_dir, dataset_dir)
+    ctx.report("preparing", 5.0)
+    return data_dir, label_count
+
+
+def legacy_blob_client():
+    from workers.services import tracking_service
+
+    return tracking_service._blob_client()
 
 
 def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent) -> float:
