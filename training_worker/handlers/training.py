@@ -108,16 +108,42 @@ NO_LABELS = (
 
 
 def prepare_training_data(request: dict, scratch_dir: Path, ctx: RunContext) -> tuple[Path, int]:
-    """Build the training labels from the job's dataset (review overrides applied).
+    """Build the training data from the published version: its final labels, its classes and its own split.
 
-    Returns the prepared directory and the number of label files. Raises
-    :class:`NonRetryable` when the job has no dataset or nothing is left to train on.
+    Returns the prepared directory and the number of label files. Raises :class:`NonRetryable` when the version
+    has no labels. (Runs queued before versions existed carry no ``version_prefix``; they train on the draft, as before.)
     """
     from foundry_api import training_prep
-    from foundry_api.blob import StagingArea, keys
+    from foundry_api.blob import StagingArea
     from foundry_api.config import load_settings
 
     settings = load_settings()
+    if not request.get("version_prefix"):
+        return _prepare_from_draft(request, scratch_dir, ctx, settings)
+    container = request.get("version_container") or settings.blob.dataset_version_container
+    version_dir = scratch_dir / "version"
+    staged = StagingArea(legacy_blob_client(), settings).stage_prefix(
+        container, str(request["version_prefix"]), version_dir,
+        include=lambda relative: relative in ("objects.json", "split.json") or relative.startswith("labels/"),
+    )
+    if staged == 0:
+        raise NonRetryable("The version has no files to train on.")
+    ctx.report("preparing", 3.0)
+    ctx.check_cancel()
+    data_dir = scratch_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    label_count = training_prep.copy_version_labels(version_dir, data_dir)
+    if label_count == 0:
+        raise NonRetryable(NO_LABELS)
+    training_prep.write_training_data_yaml(data_dir, version_dir)
+    ctx.report("preparing", 5.0)
+    return data_dir, label_count
+
+
+def _prepare_from_draft(request: dict, scratch_dir: Path, ctx: RunContext, settings) -> tuple[Path, int]:
+    from foundry_api import training_prep
+    from foundry_api.blob import StagingArea, keys
+
     container = request.get("dataset_container") or settings.blob.dataset_container
     dataset_dir = scratch_dir / "dataset"
     staged = StagingArea(legacy_blob_client(), settings).stage_prefix(
