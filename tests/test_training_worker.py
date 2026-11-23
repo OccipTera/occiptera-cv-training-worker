@@ -9,7 +9,7 @@ from training_worker.train_yolo import _select_dataloader_workers, main
 
 
 def test_worker_preserves_training_options_and_emits_migrated_logs(
-    tmp_path, monkeypatch, capsys, fake_container
+    tmp_path, monkeypatch, capsys, worker_env
 ):
     from cvf_core.blob import keys
 
@@ -21,7 +21,7 @@ def test_worker_preserves_training_options_and_emits_migrated_logs(
         (data_dir / "labels" / split / "frame.txt").write_text("0 0.5 0.5 0.2 0.2\n")
     (data_dir / "data.yaml").write_text("path: .\ntrain: images/train\nval: images/val\n")
 
-    container = fake_container
+    container = worker_env
     settings = container.settings
     monkeypatch.setattr(
         "cvf_core.blob.build_blob_client", lambda _: container.blob_client
@@ -147,11 +147,11 @@ def test_worker_preserves_training_options_and_emits_migrated_logs(
 
 
 def test_worker_preserves_aborted_message_for_missing_dataset(
-    tmp_path, monkeypatch, fake_container
+    tmp_path, monkeypatch, worker_env
 ):
     from cvf_core.blob import keys
 
-    container = fake_container
+    container = worker_env
     settings = container.settings
     monkeypatch.setattr(
         "cvf_core.blob.build_blob_client", lambda _: container.blob_client
@@ -240,10 +240,10 @@ def _labelled_dataset(tmp_path: Path, frames=(0, 2)) -> tuple[Path, Path]:
     return data_dir, data_yaml
 
 
-def test_rebuild_images_cuts_the_labelled_frames_out_of_the_source_video(tmp_path, fake_container):
+def test_rebuild_images_cuts_the_labelled_frames_out_of_the_source_video(tmp_path, worker_env):
     from training_worker import train_yolo as tw
 
-    blob = fake_container.blob_client
+    blob = worker_env.blob_client
     blob.ensure_containers(["source-videos"])
     clip = tmp_path / "clip.mp4"
     _write_clip(clip)
@@ -263,10 +263,10 @@ def test_rebuild_images_cuts_the_labelled_frames_out_of_the_source_video(tmp_pat
     assert not (scratch / "source-video").exists()  # the downloaded video is not kept
 
 
-def test_rebuild_images_refuses_a_video_that_changed_after_it_was_checked(tmp_path, fake_container):
+def test_rebuild_images_refuses_a_video_that_changed_after_it_was_checked(tmp_path, worker_env):
     from training_worker import train_yolo as tw
 
-    blob = fake_container.blob_client
+    blob = worker_env.blob_client
     blob.ensure_containers(["source-videos"])
     clip = tmp_path / "clip.mp4"
     _write_clip(clip)
