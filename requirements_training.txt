@@ -4,7 +4,7 @@
 ultralytics==8.4.175
 opencv-python-headless==5.0.0.93
 numpy==2.5.2
-pillow==12.3.0
+pillow==13.0.0
 tqdm==4.70.0
 matplotlib==3.11.1
 scipy
