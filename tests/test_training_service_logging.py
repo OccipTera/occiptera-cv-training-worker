@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from cvf_core.logging.worker_log import get_worker_publisher, reset_worker_publisher
-from workers.services import training_service as tsv
+from training_worker import training_service as tsv
 
 
 class FakeTransport:

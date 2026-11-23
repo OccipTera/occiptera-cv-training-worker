@@ -18,13 +18,11 @@ import subprocess
 from pathlib import Path
 
 from cvf_core.logging.worker_log import get_worker_publisher
-from workers.envconfig import env_str
+from cvf_core.worker.envconfig import env_str
 
-# This file lives in backend/workers/services/; the one-shot worker it spawns
-# is its sibling one level up in backend/workers/.
+# The one-shot YOLO training script it spawns is its sibling in this package.
 SERVICE_DIR = Path(__file__).resolve().parent
-WORKERS_DIR = SERVICE_DIR.parent
-WORKER_SCRIPT = Path(env_str("TRAINING_WORKER_SCRIPT", str(WORKERS_DIR / "training_worker.py")))
+WORKER_SCRIPT = Path(env_str("TRAINING_WORKER_SCRIPT", str(SERVICE_DIR / "train_yolo.py")))
 
 TRAINING_LOG_SERVICE = "training-worker"
 

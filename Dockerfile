@@ -69,10 +69,9 @@ RUN for f in /opt/weights/*.pt; do ln "$f" /opt/; done \
     && mkdir -p /scratch /opt/runs /opt/datasets \
     && chown -R app /scratch /opt/weights /opt/runs /opt/datasets /opt/ultralytics-config
 
-COPY workers/ /opt/workers/
+COPY services/training_worker/training_worker/ /opt/training_worker/
 # The shared core package (queue, blob, settings, domain, auth, logging).
 COPY packages/cvf_core/cvf_core/ /opt/cvf_core/
-COPY foundry_api/ /opt/foundry_api/
 
 ENV UPLOAD_DIR=/scratch \
     WORKER_MODE=loop \
@@ -80,7 +79,7 @@ ENV UPLOAD_DIR=/scratch \
 
 LABEL org.opencontainers.image.title="cv-foundry-worker-training"
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3     CMD ["python", "-m", "workers.liveness", "--max-age", "180"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3     CMD ["python", "-m", "cvf_core.worker.liveness", "--max-age", "180"]
 USER app
 WORKDIR /opt
-CMD ["python", "-m", "workers.main"]
+CMD ["python", "-m", "training_worker.main"]

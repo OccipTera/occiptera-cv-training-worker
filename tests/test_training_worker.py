@@ -4,7 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from training_worker import _select_dataloader_workers, main
+
+from training_worker.train_yolo import _select_dataloader_workers, main
 
 
 def test_worker_preserves_training_options_and_emits_migrated_logs(
@@ -98,13 +99,13 @@ def test_worker_preserves_training_options_and_emits_migrated_logs(
 
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=FakeCuda()))
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=FakeModel))
-    monkeypatch.setattr("training_worker.os.cpu_count", lambda: 16)
+    monkeypatch.setattr("training_worker.train_yolo.os.cpu_count", lambda: 16)
     monkeypatch.setattr(
-        "training_worker.shutil.disk_usage",
+        "training_worker.train_yolo.shutil.disk_usage",
         lambda _: SimpleNamespace(total=8 * 1024 ** 3),
     )
     monkeypatch.setattr(sys, "argv", [
-        "training_worker.py", str(request_file), str(result_file), str(log_file)
+        "train_yolo.py", str(request_file), str(result_file), str(log_file)
     ])
 
     main()
@@ -169,7 +170,7 @@ def test_worker_preserves_aborted_message_for_missing_dataset(
         "artifact_key": artifact_key,
     }))
     monkeypatch.setattr(sys, "argv", [
-        "training_worker.py", str(request_file), str(result_file), str(log_file)
+        "train_yolo.py", str(request_file), str(result_file), str(log_file)
     ])
 
     with pytest.raises(SystemExit) as exc:
@@ -203,7 +204,7 @@ def test_data_yaml_is_pointed_at_the_workers_own_copy(tmp_path):
     """The API writes its own absolute path; the worker must override it."""
     import yaml
 
-    from workers.training_worker import _localize_data_yaml
+    from training_worker.train_yolo import _localize_data_yaml
 
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -240,7 +241,7 @@ def _labelled_dataset(tmp_path: Path, frames=(0, 2)) -> tuple[Path, Path]:
 
 
 def test_rebuild_images_cuts_the_labelled_frames_out_of_the_source_video(tmp_path, fake_container):
-    import training_worker as tw
+    from training_worker import train_yolo as tw
 
     blob = fake_container.blob_client
     blob.ensure_containers(["source-videos"])
@@ -263,7 +264,7 @@ def test_rebuild_images_cuts_the_labelled_frames_out_of_the_source_video(tmp_pat
 
 
 def test_rebuild_images_refuses_a_video_that_changed_after_it_was_checked(tmp_path, fake_container):
-    import training_worker as tw
+    from training_worker import train_yolo as tw
 
     blob = fake_container.blob_client
     blob.ensure_containers(["source-videos"])

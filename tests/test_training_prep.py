@@ -6,10 +6,10 @@ from pathlib import Path
 import pytest
 
 from cvf_core.queue.messages import JobKind
+from cvf_core.worker import job_io as legacy
+from cvf_core.worker.runner import NonRetryable, RunContext
 from foundry_api.tests.test_training_routes import _make_dataset
-from workers.handlers.training import NO_LABELS, prepare_training_data
-from workers.runner import NonRetryable, RunContext
-from workers.services import tracking_service as legacy
+from training_worker.handlers.training import NO_LABELS, prepare_training_data
 
 
 def _ctx():

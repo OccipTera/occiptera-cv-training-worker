@@ -20,10 +20,10 @@ import time
 from pathlib import Path
 
 from cvf_core.domain.training_errors import classify_training_error
-from foundry_api.training_metrics import parse_epoch_metrics
-from workers.events import legacy_sink
-from workers.runner import Cancelled, NonRetryable, RunContext
-from workers.services import training_service as legacy
+from cvf_core.worker.events import legacy_sink
+from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
+from training_worker import training_service as legacy
+from training_worker.training_metrics import parse_epoch_metrics
 
 KILL_GRACE_SECONDS = 15
 POLL_SECONDS = 1.0
@@ -164,7 +164,7 @@ def _prepare_from_draft(request: dict, scratch_dir: Path, ctx: RunContext, setti
 
 
 def legacy_blob_client():
-    from workers.services import tracking_service
+    from cvf_core.worker import job_io as tracking_service
 
     return tracking_service._blob_client()
 
