@@ -1,0 +1,2 @@
+# The shared core package, from its release tag. The monorepo builds pass the local folder instead (build context core-src).
+occiptera-cv-core @ git+https://github.com/OccipTera/occiptera-cv-core.git@v0.1.0
