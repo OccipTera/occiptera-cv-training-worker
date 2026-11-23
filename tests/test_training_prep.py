@@ -1,14 +1,13 @@
 """The training worker prepares its own labels (plan 06 §3.7)."""
 
 import threading
-from pathlib import Path
 
 import pytest
 
 from cvf_core.queue.messages import JobKind
+from cvf_core.testing.datasets import make_dataset
 from cvf_core.worker import job_io as legacy
 from cvf_core.worker.runner import NonRetryable, RunContext
-from foundry_api.tests.test_training_routes import _make_dataset
 from training_worker.handlers.training import NO_LABELS, prepare_training_data
 
 
@@ -21,13 +20,13 @@ def _request(container):
 
 
 @pytest.fixture()
-def blob(fake_container, monkeypatch):
-    monkeypatch.setattr(legacy, "_blob_client", lambda: fake_container.blob_client)
-    return fake_container
+def blob(worker_env, monkeypatch):
+    monkeypatch.setattr(legacy, "_blob_client", lambda: worker_env.blob_client)
+    return worker_env
 
 
 def test_labels_are_built_from_the_dataset_with_review_overrides_applied(blob, tmp_path):
-    _make_dataset(blob, Path(blob.settings.upload_dir), "job-1", with_overrides=True)
+    make_dataset(blob, "job-1", with_overrides=True)
     data_dir, count = prepare_training_data(_request(blob), tmp_path, _ctx())
 
     assert count == 2 and (data_dir / "data.yaml").is_file()
@@ -52,7 +51,7 @@ def test_a_dataset_whose_labels_are_all_overridden_away_is_refused(blob, tmp_pat
 
     from cvf_core.blob import keys
 
-    _make_dataset(blob, Path(blob.settings.upload_dir), "job-1")
+    make_dataset(blob, "job-1")
     # Exclude every frame in Review.
     blob.blob_client.upload_bytes(
         json.dumps({"ignoredFrames": [0, 1]}).encode(), blob.settings.blob.dataset_container,
