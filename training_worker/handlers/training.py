@@ -19,7 +19,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from foundry_api.errors import classify_training_error
+from cvf_core.domain.training_errors import classify_training_error
 from foundry_api.training_metrics import parse_epoch_metrics
 from workers.events import legacy_sink
 from workers.runner import Cancelled, NonRetryable, RunContext
@@ -113,11 +113,11 @@ def prepare_training_data(request: dict, scratch_dir: Path, ctx: RunContext) -> 
     Returns the prepared directory and the number of label files. Raises :class:`NonRetryable` when the version
     has no labels. (Runs queued before versions existed carry no ``version_prefix``; they train on the draft, as before.)
     """
-    from foundry_api import training_prep
-    from foundry_api.blob import StagingArea
-    from foundry_api.config import load_settings
+    from cvf_core.blob import StagingArea
+    from cvf_core.domain import training_prep
+    from cvf_core.settings import load_worker_settings
 
-    settings = load_settings()
+    settings = load_worker_settings()
     if not request.get("version_prefix"):
         return _prepare_from_draft(request, scratch_dir, ctx, settings)
     container = request.get("version_container") or settings.blob.dataset_version_container
@@ -141,8 +141,8 @@ def prepare_training_data(request: dict, scratch_dir: Path, ctx: RunContext) -> 
 
 
 def _prepare_from_draft(request: dict, scratch_dir: Path, ctx: RunContext, settings) -> tuple[Path, int]:
-    from foundry_api import training_prep
-    from foundry_api.blob import StagingArea, keys
+    from cvf_core.blob import StagingArea, keys
+    from cvf_core.domain import training_prep
 
     container = request.get("dataset_container") or settings.blob.dataset_container
     dataset_dir = scratch_dir / "dataset"

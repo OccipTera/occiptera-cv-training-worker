@@ -70,8 +70,8 @@ RUN for f in /opt/weights/*.pt; do ln "$f" /opt/; done \
     && chown -R app /scratch /opt/weights /opt/runs /opt/datasets /opt/ultralytics-config
 
 COPY workers/ /opt/workers/
-COPY common_logging/ /opt/common_logging/
-COPY auth_core/ /opt/auth_core/
+# The shared core package (queue, blob, settings, domain, auth, logging).
+COPY packages/cvf_core/cvf_core/ /opt/cvf_core/
 COPY foundry_api/ /opt/foundry_api/
 
 ENV UPLOAD_DIR=/scratch \

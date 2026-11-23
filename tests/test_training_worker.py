@@ -10,7 +10,7 @@ from training_worker import _select_dataloader_workers, main
 def test_worker_preserves_training_options_and_emits_migrated_logs(
     tmp_path, monkeypatch, capsys, fake_container
 ):
-    from foundry_api.blob import keys
+    from cvf_core.blob import keys
 
     data_dir = tmp_path / "dataset"
     for split in ("train", "val"):
@@ -23,7 +23,7 @@ def test_worker_preserves_training_options_and_emits_migrated_logs(
     container = fake_container
     settings = container.settings
     monkeypatch.setattr(
-        "foundry_api.blob.build_blob_client", lambda _: container.blob_client
+        "cvf_core.blob.build_blob_client", lambda _: container.blob_client
     )
     run_id = "train-worker-test"
     input_prefix = keys.training_key(run_id, "input/")
@@ -148,12 +148,12 @@ def test_worker_preserves_training_options_and_emits_migrated_logs(
 def test_worker_preserves_aborted_message_for_missing_dataset(
     tmp_path, monkeypatch, fake_container
 ):
-    from foundry_api.blob import keys
+    from cvf_core.blob import keys
 
     container = fake_container
     settings = container.settings
     monkeypatch.setattr(
-        "foundry_api.blob.build_blob_client", lambda _: container.blob_client
+        "cvf_core.blob.build_blob_client", lambda _: container.blob_client
     )
     run_id = "train-worker-missing-dataset"
     input_prefix = keys.training_key(run_id, "input/")

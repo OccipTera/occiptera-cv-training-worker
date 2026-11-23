@@ -45,8 +45,8 @@ def _rebuild_images(source_video: dict, data_dir: Path, data_yaml: Path, scratch
     The API only prepares labels (it never decodes video). The video is fetched
     pinned to the version the media check validated, used, and deleted again.
     """
-    from foundry_api.blob.client import BlobModifiedError
-    from foundry_api.training_images import ensure_train_val_split, materialize_training_images
+    from cvf_core.blob.client import BlobModifiedError
+    from cvf_core.domain.training_images import ensure_train_val_split, materialize_training_images
 
     video_path = scratch_dir / "source-video"
     _log(log_file, run_id, "Downloading the source video.", curated=True)
@@ -181,7 +181,7 @@ def _dataset_summary(data_dir: Path) -> tuple[dict[str, int], int]:
 def _select_dataloader_workers(cpu_count: int | None, shared_memory_bytes: int) -> int:
     cpu_limit = max(0, (cpu_count or 1) - 1)
     memory_limit = max(0, shared_memory_bytes // SHARED_MEMORY_PER_WORKER)
-    from foundry_api.config.tunables import get_tunables
+    from cvf_core.settings.tunables import get_tunables
 
     return min(get_tunables().training_max_dataloader_workers, cpu_limit, memory_limit)
 
@@ -228,10 +228,10 @@ def main() -> None:
     data_dir: Path | None = None
     model_dir: Path | None = None
     try:
-        from foundry_api.blob import StagingArea, build_blob_client, keys
-        from foundry_api.config import load_settings
+        from cvf_core.blob import StagingArea, build_blob_client, keys
+        from cvf_core.settings import load_worker_settings
 
-        settings = load_settings()
+        settings = load_worker_settings()
         if not run_id.startswith("train-") or "/" in run_id or "\\" in run_id or ".." in run_id:
             raise ValueError("Invalid training run id")
         artifact_key = keys.training_key(run_id, "models/best.pt")

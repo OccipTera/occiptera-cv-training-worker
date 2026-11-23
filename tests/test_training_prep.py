@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from foundry_api.dispatch.messages import JobKind
+from cvf_core.queue.messages import JobKind
 from foundry_api.tests.test_training_routes import _make_dataset
 from workers.handlers.training import NO_LABELS, prepare_training_data
 from workers.runner import NonRetryable, RunContext
@@ -50,7 +50,7 @@ def test_a_job_without_a_dataset_cannot_be_prepared(blob, tmp_path):
 def test_a_dataset_whose_labels_are_all_overridden_away_is_refused(blob, tmp_path):
     import json
 
-    from foundry_api.blob import keys
+    from cvf_core.blob import keys
 
     _make_dataset(blob, Path(blob.settings.upload_dir), "job-1")
     # Exclude every frame in Review.

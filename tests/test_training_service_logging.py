@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from common_logging.worker_log import get_worker_publisher, reset_worker_publisher
+from cvf_core.logging.worker_log import get_worker_publisher, reset_worker_publisher
 from workers.services import training_service as tsv
 
 

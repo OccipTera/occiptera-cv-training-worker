@@ -17,7 +17,7 @@ import signal
 import subprocess
 from pathlib import Path
 
-from common_logging.worker_log import get_worker_publisher
+from cvf_core.logging.worker_log import get_worker_publisher
 from workers.envconfig import env_str
 
 # This file lives in backend/workers/services/; the one-shot worker it spawns
