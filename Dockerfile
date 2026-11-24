@@ -85,7 +85,7 @@ RUN for f in /opt/weights/*.pt; do ln "$f" /opt/; done \
     && mkdir -p /scratch /opt/runs /opt/datasets \
     && chown -R app /scratch /opt/weights /opt/runs /opt/datasets /opt/ultralytics-config
 
-COPY services/training_worker/training_worker/ /opt/training_worker/
+COPY training_worker/ /opt/training_worker/
 # The shared core package (queue, blob, settings, domain, auth, logging), built in the "core" stage above.
 COPY --from=core /core/ /opt/
 

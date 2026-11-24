@@ -5,3 +5,4 @@
 -r requirements_core.txt
 pytest==9.1.1
 opencv-python-headless==5.0.0.93
+ruff==0.15.12
