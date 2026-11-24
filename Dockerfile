@@ -6,7 +6,7 @@ ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 # local builds: --build-context core-src=<core checkout>) it is installed from that folder; without one it is installed from
 # the release tag pinned in requirements_core.txt, using a read token passed as the BuildKit secret "core_token".
 FROM scratch AS core-src
-FROM python:3.12-slim AS core
+FROM python:3.15-slim AS core
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY requirements_core.txt /tmp/requirements_core.txt
 RUN --mount=type=secret,id=core_token --mount=type=bind,from=core-src,target=/src/core,rw \
