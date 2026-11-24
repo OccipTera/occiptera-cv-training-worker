@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [development, main]
+  workflow_call:
+    secrets:
+      CORE_TOKEN:
+        required: true
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    uses: OccipTera/occiptera-cv-infrastructure/.github/workflows/python-ci.yml@v1
+    with:
+      install: pip install -r requirements_dev.txt
+    secrets:
+      core_token: ${{ secrets.CORE_TOKEN }}
+
+  image:
+    # Build the image the way it is shipped and scan it. Nothing is pushed from a pull request.
+    uses: OccipTera/occiptera-cv-infrastructure/.github/workflows/build-image.yml@v1
+    with:
+      name: cvf-worker-training
+      dockerfile: Dockerfile
+      context: .
+      layer-cache: false
+      free-disk: true
+    secrets:
+      core_token: ${{ secrets.CORE_TOKEN }}

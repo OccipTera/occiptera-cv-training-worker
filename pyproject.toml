@@ -1,0 +1,18 @@
+# Tooling configuration for the training worker (not a packaging file: it ships as a container image).
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "training_worker"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+extend-exclude = ["__pycache__"]
+
+[tool.ruff.lint]
+# I: import order, N: PEP 8 naming, TID252: ban relative parent imports.
+select = ["E", "F", "I", "N", "TID252", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["N802"]

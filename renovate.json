@@ -1,0 +1,14 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "enabledManagers": ["pip_requirements"],
+  "includePaths": ["requirements_core.txt"],
+  "packageRules": [
+    {
+      "matchPackageNames": ["occiptera-cv-core"],
+      "groupName": "core package",
+      "commitMessageTopic": "the core package",
+      "automerge": false
+    }
+  ]
+}
