@@ -22,6 +22,11 @@ jobs:
 
   image:
     # Build the image the way it is shipped and scan it. Nothing is pushed from a pull request.
+    # The shared build workflow asks for an OIDC token (it needs one only to push); a caller must grant
+    # at least what the called workflow asks for, or the whole run fails to start.
+    permissions:
+      id-token: write
+      contents: read
     uses: OccipTera/occiptera-cv-infrastructure/.github/workflows/build-image.yml@v1
     with:
       name: cvf-worker-training
