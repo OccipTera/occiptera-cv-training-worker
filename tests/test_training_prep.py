@@ -1,4 +1,4 @@
-"""The training worker prepares its own labels (plan 06 §3.7)."""
+"""The training worker prepares its own labels."""
 
 import threading
 

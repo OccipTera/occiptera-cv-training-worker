@@ -1,4 +1,4 @@
-"""Training handler for the queue runner (plan 03).
+"""Training handler for the queue runner.
 
 Runs ``training_worker.py`` (Ultralytics YOLO fine-tune) as a child process,
 exactly as the legacy poller did, but with private scratch files and the
