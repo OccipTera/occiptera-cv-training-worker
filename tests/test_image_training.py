@@ -1,4 +1,4 @@
-"""The training image build files agree with the code they package (plan 10)."""
+"""The training image build files agree with the code they package."""
 
 import re
 from pathlib import Path
@@ -7,8 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _dockerfile() -> Path:
-    # The repository root in both layouts: the monorepo's backend/Dockerfile.training and the repository's Dockerfile.
-    return ROOT / "Dockerfile" if (ROOT / "Dockerfile").is_file() else ROOT.parents[1] / "Dockerfile.training"
+    return ROOT / "Dockerfile"
 
 
 def test_the_training_image_runs_as_an_unprivileged_user():
