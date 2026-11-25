@@ -10,3 +10,8 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # The images stay on Python 3.12: the PyTorch, SAM 2 and Ultralytics wheels and the hashed lock files are built for it.
+      # Moving to a new Python version is a deliberate change, not an automatic update.
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
