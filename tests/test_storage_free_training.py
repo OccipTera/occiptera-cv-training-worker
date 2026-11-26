@@ -79,7 +79,7 @@ def test_an_older_process_that_published_itself_leaves_nothing_to_upload(tmp_pat
     handler._publish_weights({"artifact_container": "models", "artifact_key": "x"}, "train-abc", {"status": "completed"})
 
 
-def test_a_video_the_parent_handed_over_is_used_and_kept(tmp_path, worker_env):
+def test_a_video_the_parent_handed_over_is_used_and_freed_once_the_frames_are_cut(tmp_path, worker_env):
     from tests.test_training_worker import _labelled_dataset, _write_clip
     from training_worker import train_yolo as tw
 
@@ -91,7 +91,8 @@ def test_a_video_the_parent_handed_over_is_used_and_kept(tmp_path, worker_env):
     # blob=None: this process must not need any storage client.
     tw._rebuild_images({"container": "c", "key": "k", "local_path": str(clip)}, data_dir, data_yaml, scratch, None,
                        tmp_path / "log.jsonl", "train-x")
-    assert any((data_dir / "images").rglob("*.jpg")) and clip.exists()
+    assert any((data_dir / "images").rglob("*.jpg"))
+    assert not clip.exists()  # several GB are not held through hours of training
 
 
 def test_no_module_of_the_training_worker_builds_a_storage_client_itself():
