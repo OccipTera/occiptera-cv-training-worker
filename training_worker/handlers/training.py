@@ -55,6 +55,9 @@ def _run_training(ctx: RunContext) -> dict:
         ctx.check_cancel()
         data_dir, label_count = prepare_training_data(request, scratch_dir, ctx)
         request["local_data_dir"] = str(data_dir)
+        _fetch_source_video(request, scratch_dir, run_id)
+        # The training process touches no storage: it leaves the best weights here and this handler uploads them.
+        request["local_model_dir"] = str(scratch_dir / "model-out")
         request_file.write_text(json.dumps(request), encoding="utf-8")
         ctx.emit({
             "scope": "training", "type": "log", "level": "info", "event": "training.prepared",
@@ -89,6 +92,7 @@ def _run_training(ctx: RunContext) -> dict:
         if status == "cancelled":
             raise Cancelled()
         if status == "completed" or (status is None and process.returncode == 0):
+            _publish_weights(request, run_id, result)
             return {
                 "modelPath": result.get("modelPath"),
                 "metrics": metrics,
@@ -161,6 +165,38 @@ def _prepare_from_draft(request: dict, scratch_dir: Path, ctx: RunContext, setti
     training_prep.write_training_data_yaml(data_dir, dataset_dir)
     ctx.report("preparing", 5.0)
     return data_dir, label_count
+
+
+def _fetch_source_video(request: dict, scratch_dir: Path, run_id: str) -> None:
+    """Download the source video, pinned to the version the media check validated, for the training process to cut frames from."""
+    source_video = request.get("source_video")
+    if not source_video:
+        return
+    from cvf_core.blob.client import BlobModifiedError
+
+    target = scratch_dir / "source-video-file"
+    try:
+        legacy_blob_client().download(
+            str(source_video["container"]), str(source_video["key"]), target, etag=source_video.get("etag") or None,
+        )
+    except BlobModifiedError as exc:
+        raise NonRetryable(classify_training_error("The source video changed after it was checked (video.modified).")) from exc
+    request["source_video"] = {**source_video, "local_path": str(target)}
+
+
+def _publish_weights(request: dict, run_id: str, result: dict) -> None:
+    """Upload the best weights the training process left behind, to the key the run id dictates."""
+    from cvf_core.blob import StagingArea, keys
+    from cvf_core.settings import load_worker_settings
+
+    weights = result.get("bestWeightsFile")
+    if not weights:
+        return  # an older training process published them itself
+    artifact_key = keys.training_key(run_id, "models/best.pt")
+    container = str(request.get("artifact_container") or request.get("data_container") or "")
+    if request.get("artifact_key") != artifact_key or not container:
+        raise NonRetryable("The training result does not match this run.")
+    StagingArea(legacy_blob_client(), load_worker_settings()).publish_file(container, artifact_key, Path(str(weights)))
 
 
 def legacy_blob_client():
