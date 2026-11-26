@@ -64,8 +64,10 @@ def _rebuild_images(source_video: dict, data_dir: Path, data_yaml: Path, scratch
         _log(log_file, run_id, f"Prepared {image_count} training images.", curated=True)
         validation_count, independent = ensure_train_val_split(data_dir, data_yaml)
     finally:
-        if not local_video:  # a copy the parent handed over is the parent's to remove
-            video_path.unlink(missing_ok=True)
+        # Free the disk as soon as the frames are cut, whoever downloaded the video: it can be several GB and training
+        # runs for hours afterwards. (A handed-over copy is also removed with the handler's scratch folder; a missing
+        # file is no problem there.)
+        video_path.unlink(missing_ok=True)
     if independent:
         _log(log_file, run_id,
              f"Created a train/validation split ({image_count - validation_count} train, "
