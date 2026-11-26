@@ -48,20 +48,24 @@ def _rebuild_images(source_video: dict, data_dir: Path, data_yaml: Path, scratch
     from cvf_core.blob.client import BlobModifiedError
     from cvf_core.domain.training_images import ensure_train_val_split, materialize_training_images
 
-    video_path = scratch_dir / "source-video"
-    _log(log_file, run_id, "Downloading the source video.", curated=True)
-    try:
-        blob.download(str(source_video["container"]), str(source_video["key"]), video_path,
-                      etag=source_video.get("etag") or None)
-    except BlobModifiedError as exc:
-        raise RuntimeError("The source video changed after it was checked (video.modified).") from exc
+    local_video = source_video.get("local_path")
+    video_path = Path(str(local_video)) if local_video else scratch_dir / "source-video"
+    if not local_video:
+        # No parent handed us a copy: fetch it here, pinned to the version the media check validated.
+        _log(log_file, run_id, "Downloading the source video.", curated=True)
+        try:
+            blob.download(str(source_video["container"]), str(source_video["key"]), video_path,
+                          etag=source_video.get("etag") or None)
+        except BlobModifiedError as exc:
+            raise RuntimeError("The source video changed after it was checked (video.modified).") from exc
     try:
         _log(log_file, run_id, "Rebuilding training images from the source video.", curated=True)
         image_count, _ = materialize_training_images(data_dir, video_path)
         _log(log_file, run_id, f"Prepared {image_count} training images.", curated=True)
         validation_count, independent = ensure_train_val_split(data_dir, data_yaml)
     finally:
-        video_path.unlink(missing_ok=True)
+        if not local_video:  # a copy the parent handed over is the parent's to remove
+            video_path.unlink(missing_ok=True)
     if independent:
         _log(log_file, run_id,
              f"Created a train/validation split ({image_count - validation_count} train, "
@@ -210,12 +214,14 @@ def main() -> None:
     result_file = Path(result_path)
 
     def finish(status: str, model_path: str | None = None, error: str | None = None,
-               metrics: dict | None = None) -> None:
+               metrics: dict | None = None, best_weights_file: str | None = None) -> None:
         payload: dict = {
             "status": status,
             "returncode": 0 if status == "completed" else 1,
             "modelPath": model_path,
         }
+        if best_weights_file:
+            payload["bestWeightsFile"] = best_weights_file
         if metrics:
             payload["metrics"] = metrics
         if error:
@@ -228,8 +234,9 @@ def main() -> None:
     data_dir: Path | None = None
     model_dir: Path | None = None
     try:
-        from cvf_core.blob import StagingArea, build_blob_client, keys
+        from cvf_core.blob import StagingArea, keys
         from cvf_core.settings import load_worker_settings
+        from cvf_core.worker.artifacts import worker_blob_client
 
         settings = load_worker_settings()
         if not run_id.startswith("train-") or "/" in run_id or "\\" in run_id or ".." in run_id:
@@ -243,7 +250,9 @@ def main() -> None:
 
         scratch_dir = Path(settings.upload_dir) / "training" / run_id
         model_dir = scratch_dir / "models"
-        staging = StagingArea(build_blob_client(settings), settings)
+        # The handler that spawned this process does the storage work (stages the data, hands over the source video,
+        # publishes the weights), so this process normally touches no storage at all and holds no credential.
+        staging: StagingArea | None = None
         local_data_dir = request.get("local_data_dir")
         if local_data_dir:
             # The handler already prepared the dataset on this machine.
@@ -253,6 +262,7 @@ def main() -> None:
             if request.get("data_prefix") != input_prefix:
                 raise ValueError("Training input prefix does not match the run id")
             data_dir = scratch_dir / "data"
+            staging = StagingArea(worker_blob_client(), settings)
             staged_count = staging.stage_prefix(container, input_prefix, data_dir)
             if staged_count == 0:
                 raise FileNotFoundError(f"No training data found at {container}/{input_prefix}")
@@ -264,8 +274,8 @@ def main() -> None:
         _localize_data_yaml(data_yaml, data_dir)
         source_video = request.get("source_video")
         if source_video:
-            _rebuild_images(source_video, data_dir, data_yaml, scratch_dir, build_blob_client(settings),
-                            log_file, run_id)
+            _rebuild_images(source_video, data_dir, data_yaml, scratch_dir,
+                            None if source_video.get("local_path") else worker_blob_client(), log_file, run_id)
         _log(log_file, run_id, f"Preparing training dataset from '{data_yaml}'.", curated=True)
         split_images, class_count = _dataset_summary(data_dir)
         _log(
@@ -484,9 +494,21 @@ def main() -> None:
         # Copy best weights to a stable path so the API can report one location.
         stable = model_dir / "best.pt"
         shutil.copy2(best_pt, stable)
-        staging.publish_file(container, artifact_key, stable)
         model_reference = f"blob://{container}/{artifact_key}"
-        _log(log_file, run_id, f"Best checkpoint published to '{model_reference}'.", curated=True)
+        weights_out = request.get("local_model_dir")
+        if weights_out:
+            # The parent publishes: leave the weights where it can read them (this process's scratch is removed).
+            Path(str(weights_out)).mkdir(parents=True, exist_ok=True)
+            handed_over = Path(str(weights_out)) / "best.pt"
+            shutil.copy2(stable, handed_over)
+            best_weights_file = str(handed_over)
+            _log(log_file, run_id, "Best checkpoint saved; uploading it next.", curated=True)
+        else:
+            if staging is None:
+                staging = StagingArea(worker_blob_client(), settings)
+            staging.publish_file(container, artifact_key, stable)
+            best_weights_file = None
+            _log(log_file, run_id, f"Best checkpoint published to '{model_reference}'.", curated=True)
 
         metrics = dict(final_metrics)
         map50 = _metric_value(results, "metrics/mAP50(B)")
@@ -505,7 +527,7 @@ def main() -> None:
             completion += f" ({metric_summary})"
         _log(log_file, run_id, completion,
              percent=100.0, curated=True)
-        finish("completed", model_path=model_reference, metrics=metrics)
+        finish("completed", model_path=model_reference, metrics=metrics, best_weights_file=best_weights_file)
         _log(log_file, run_id, f"Worker finished successfully for run {run_id}.",
              curated=True)
     except Exception as exc:  # noqa: BLE001 - any failure is a FAILED result
