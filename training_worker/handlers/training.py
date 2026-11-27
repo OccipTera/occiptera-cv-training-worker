@@ -126,10 +126,16 @@ def prepare_training_data(request: dict, scratch_dir: Path, ctx: RunContext) -> 
         return _prepare_from_draft(request, scratch_dir, ctx, settings)
     container = request.get("version_container") or settings.blob.dataset_version_container
     version_dir = scratch_dir / "version"
-    staged = StagingArea(legacy_blob_client(), settings).stage_prefix(
-        container, str(request["version_prefix"]), version_dir,
-        include=lambda relative: relative in ("objects.json", "split.json") or relative.startswith("labels/"),
-    )
+    client = legacy_blob_client()
+    prefix = str(request["version_prefix"])
+    # The version is read the way the workload declaration grants it: the two files by name and the labels folder
+    # as a listing, never the whole prefix (a run on a user's machine may not list it).
+    staged = StagingArea(client, settings).stage_prefix(container, f"{prefix}labels/", version_dir / "labels")
+    version_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("objects.json", "split.json"):
+        if client.get_size(container, f"{prefix}{name}") is not None:
+            client.download(container, f"{prefix}{name}", version_dir / name)
+            staged += 1
     if staged == 0:
         raise NonRetryable("The version has no files to train on.")
     ctx.report("preparing", 3.0)
