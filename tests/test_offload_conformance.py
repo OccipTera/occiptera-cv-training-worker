@@ -179,13 +179,6 @@ def test_the_draft_path_training_handler_passes_the_offload_conformance(monkeypa
                        _training_request(version=False), job_id=JOB_ID, run_id=RUN_ID)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the version path stages via list_blobs of the whole version prefix, "
-           "but the descriptor grants it only file by file (only: objects.json, "
-           "split.json, labels/); training_worker/handlers/training.py:129 "
-           "(prepare_training_data) would be refused by the broker on a user's machine",
-)
 def test_the_version_path_training_handler_passes_the_offload_conformance(monkeypatch):
     """The real run_training on a published dataset version (only objects.json,
     split.json and labels/ of the version prefix) touches only what training.run
@@ -196,9 +189,8 @@ def test_the_version_path_training_handler_passes_the_offload_conformance(monkey
 
 
 def test_the_version_scope_grants_the_files_but_not_the_prefix_list():
-    """What the xfail above pins, as a plain assertion: the descriptor grants the
-    version's files by name, but the ``list_blobs`` of the whole prefix the
-    handler's staging performs is outside the scope."""
+    """The descriptor grants the version's files by name and the labels folder, but
+    not a listing of the whole prefix: the handler must read it that way."""
     scope = scope_for(JobKind.TRAINING_RUN, _training_request(version=True), JOB_ID, RUN_ID)
     assert not scope.allows("dataset-versions", VERSION_PREFIX, "read")
     assert scope.allows("dataset-versions", f"{VERSION_PREFIX}objects.json", "read")
