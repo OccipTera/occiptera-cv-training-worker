@@ -14,12 +14,12 @@ import os
 import re
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
 
 from cvf_core.domain.training_errors import classify_training_error
+from cvf_core.worker.children import child_command
 from cvf_core.worker.events import legacy_sink
 from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
 from training_worker import training_service as legacy
@@ -67,7 +67,7 @@ def _run_training(ctx: RunContext) -> dict:
         ctx.report("training", 0.0)
         ctx.check_cancel()
         process = subprocess.Popen(
-            [sys.executable, str(legacy.WORKER_SCRIPT), str(request_file), str(result_file), str(log_file)],
+            child_command("training_worker.train_yolo", legacy.WORKER_SCRIPT, str(request_file), str(result_file), str(log_file)),
             start_new_session=os.name != "nt",
         )
         tail_state = {"offset": 0, "seq": 0}
