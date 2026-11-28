@@ -4,6 +4,11 @@ The ``worker_env`` fixture builds a worker test environment (fake blob over a
 temp tree, worker settings, staging area) from ``cvf_core.testing`` — no API import.
 """
 
+import os
+
+# Tests never read the worker's appsettings.json or a settings store: the loaded marker makes core treat the process as done.
+os.environ["CVF_SETTINGS_LOADED"] = "1"
+
 import sys
 from pathlib import Path
 
