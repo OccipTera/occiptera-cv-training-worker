@@ -1,0 +1,21 @@
+# What the training role's runtime bundle carries besides PyTorch (the base layer has torch and torchvision) and the YOLO base weights
+# (not in the bundle yet). Versions match the container image (Dockerfile, requirements_training.txt, requirements_worker.txt). The shared
+# core's own dependencies are listed because the bundle installs without dependency resolution.
+ultralytics==8.4.175
+opencv-python-headless==5.0.0.93
+numpy==2.5.2
+pillow==13.0.0
+tqdm==4.70.0
+matplotlib==3.11.1
+scipy
+azure-storage-blob==12.25.0
+azure-identity==1.25.1
+starlette==1.6.0
+pydantic==2.13.5
+httpx==0.28.1
+azure-storage-queue==12.12.0
+azure-appconfiguration==1.10.0
+azure-keyvault-secrets==4.12.0
+cryptography
+pyjwt
+pyyaml
