@@ -1,0 +1,11 @@
+# The training role's runtime bundle for a user's own machine (design 10 section 7): what the shared builder packs. DRAFT: not built yet; the
+# first real build is part of the Windows spike. Known questions it will answer: whether the compiled worker can be started as
+# "python -m training_worker.main" and whether the training child process (train_yolo.py) can run as a compiled module.
+role: training
+entryModule: training_worker.main
+python: "3.12"
+lockFile: bundle.lock.txt
+torch: { version: "2.13.0", vision: "0.28.0", cuda: "13.0" }
+codePackages: [training_worker, cvf_core]
+# No model weights are shipped: the YOLO base weights (yolov8n/s/m, yolo26n/s/m, detect and -obb) and the plotting font (Arial.ttf)
+# are not in the bundle yet; where they come from at run time is an open question for the lead.
