@@ -321,8 +321,10 @@ def main() -> None:
             raise ValueError(f"Unsupported YOLO task type: {task_type}")
         weights_name = f"{model_id}-obb.pt" if task_type == "obb" else f"{model_id}.pt"
         _log(log_file, run_id, f"Loading base model '{weights_name}'…", curated=True)
+        from training_worker.weights import base_weights_reference, configure_ultralytics
+        configure_ultralytics()
         from ultralytics import YOLO
-        model = YOLO(weights_name, task=task_type)
+        model = YOLO(base_weights_reference(weights_name), task=task_type)
         _log(log_file, run_id, f"Loaded {task_type.upper()} base model '{weights_name}'.", curated=True)
 
         # Ultralytics emits fit-epoch callbacks after validation metrics update.
