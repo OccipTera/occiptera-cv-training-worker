@@ -1,2 +1,2 @@
 # The shared core package, from its release tag. Local builds (dev/compose.yaml) pass the core checkout as the build context core-src instead.
-occiptera-cv-core @ git+https://github.com/OccipTera/occiptera-cv-core.git@v0.6.2
+occiptera-cv-core @ git+https://github.com/OccipTera/occiptera-cv-core.git@v0.7.2
