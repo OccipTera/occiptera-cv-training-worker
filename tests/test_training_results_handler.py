@@ -10,6 +10,15 @@ import sys
 from pathlib import Path
 
 import pytest
+from test_offload_conformance import (
+    ARTIFACT_KEY,
+    JOB_ID,
+    RUN_ID,
+    TRAINING_CONTAINER,
+    FakeTrainingProcess,
+    _seed_inputs,
+    _training_request,
+)
 
 from cvf_core.blob import keys
 from cvf_core.domain.training_contract import load_training_contract
@@ -21,15 +30,6 @@ from cvf_core.domain.training_results import (
 )
 from cvf_core.queue.messages import JobKind
 from cvf_core.testing.offload import assert_offloadable
-from test_offload_conformance import (
-    ARTIFACT_KEY,
-    JOB_ID,
-    RUN_ID,
-    TRAINING_CONTAINER,
-    FakeTrainingProcess,
-    _seed_inputs,
-    _training_request,
-)
 from training_worker.handlers import training as training_handler
 
 

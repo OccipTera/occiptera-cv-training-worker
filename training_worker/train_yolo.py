@@ -21,7 +21,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from cvf_core.domain.training_results import MAX_EPOCH_POINTS, downsample, epoch_point, metrics_series_document
+from cvf_core.domain.training_results import (
+    MAX_EPOCH_POINTS,
+    downsample,
+    epoch_point,
+    metrics_series_document,
+)
 from training_worker.adapters import adapter_for
 
 SHARED_MEMORY_PER_WORKER = 1024 * 1024 * 1024
