@@ -9,7 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from cvf_core.domain.training_contract import load_training_contract
+import training_worker.adapters as adapter_registry
+from cvf_core.domain.training_contract import load_training_contract, parse_training_contract
 from cvf_core.domain.training_results import parse_result_document
 from training_worker.adapters import adapter_for
 from training_worker.adapters.base import TrainingAdapter
@@ -86,6 +87,88 @@ def test_adapter_for_resolves_the_family():
     assert isinstance(adapter_for("ultralytics.detect"), UltralyticsDetectAdapter)
     with pytest.raises(ValueError, match="unknown training family 'nope'"):
         adapter_for("nope")
+
+
+# A second, fictional family beside Ultralytics detection (core's tests/domain/training_contract_two_families.yaml).
+_TWO_FAMILIES_CONTRACT = """
+version: 1
+families:
+  - {id: ultralytics.detect, label: Detection, help: Finds objects.}
+  - {id: example.classify, label: Classification, help: Names what is in a frame.}
+parameters:
+  - {id: epochs, label: Epochs, help: How long., type: int, min: 1, max: 100, step: 1, default: 10,
+     families: [ultralytics.detect, example.classify]}
+  - id: backbone
+    label: Backbone
+    help: Classification only.
+    type: choice
+    choices: [{id: small, label: Small}, {id: large, label: Large}]
+    default: small
+    families: [example.classify]
+presets:
+  - {id: normal, label: Normal, help: Normal., relativeTime: 1, default: true, values: {epochs: 10, backbone: large}}
+metrics:
+  - {id: loss, label: Loss, help: Lower is better., unit: loss, better: lower, families: [example.classify]}
+best: loss
+charts:
+  - {id: loss, title: Loss, help: Falls., y: auto, metrics: [loss]}
+tiles: [loss]
+documents:
+  - {id: metrics-series, title: History, help: Every epoch.}
+"""
+
+
+class ClassifyAdapter:
+    """A fake adapter for the fictional family ``example.classify``."""
+
+    family = "example.classify"
+
+    def framework_args(self, parameters: dict) -> dict:
+        args: dict = {"epochs": parameters.get("epochs", 10)}
+        if "backbone" in parameters:
+            args["model"] = f"classifier-{parameters['backbone']}"
+        return args
+
+    def epoch_metrics(self, trainer) -> dict[str, float]:
+        return {"loss": trainer.loss}
+
+    def result_documents(self, trainer, class_names: list[str]) -> list[dict]:
+        return []
+
+
+@pytest.fixture
+def two_families(monkeypatch):
+    """A test-local registry holding the default family and the fictional one."""
+    monkeypatch.setattr(
+        adapter_registry, "ADAPTERS",
+        {"ultralytics.detect": UltralyticsDetectAdapter, "example.classify": ClassifyAdapter},
+    )
+
+
+def test_a_second_family_is_resolved_without_touching_the_first(two_families):
+    assert isinstance(adapter_for("example.classify"), ClassifyAdapter)
+    assert isinstance(adapter_for("ultralytics.detect"), UltralyticsDetectAdapter)
+    assert isinstance(adapter_for(None), UltralyticsDetectAdapter)
+    with pytest.raises(ValueError, match="unknown training family 'nope'"):
+        adapter_for("nope")
+
+
+def test_the_second_family_maps_its_own_parameters(two_families):
+    adapter = adapter_for("example.classify")
+    assert adapter.framework_args({"epochs": 3, "backbone": "large"}) == {"epochs": 3, "model": "classifier-large"}
+    # the first family ignores a parameter it does not know
+    assert "model" not in adapter_for("ultralytics.detect").framework_args({"backbone": "large"})
+
+
+def test_the_shared_adapter_checks_hold_for_the_second_family(two_families):
+    contract = parse_training_contract(_TWO_FAMILIES_CONTRACT)
+    adapter = adapter_for("example.classify")
+    for parameter in contract.parameters_for(adapter.family):
+        value = parameter.min if parameter.type == "int" else _valid_value(parameter)
+        assert adapter.framework_args({parameter.id: value}) != adapter.framework_args({}), parameter.id
+    values = adapter.epoch_metrics(SimpleNamespace(loss=0.4))
+    assert set(values) == {m.id for m in contract.metrics_for(adapter.family)} <= set(contract.metric_ids)
+    assert adapter.result_documents(SimpleNamespace(), []) == []
 
 
 class _Matrix:

@@ -4,14 +4,23 @@
 means the default family, Ultralytics detection.
 """
 
+from collections.abc import Callable
+
 from training_worker.adapters.base import TrainingAdapter
 from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
 
-__all__ = ["TrainingAdapter", "UltralyticsDetectAdapter", "adapter_for"]
+__all__ = ["ADAPTERS", "DEFAULT_FAMILY", "TrainingAdapter", "UltralyticsDetectAdapter", "adapter_for"]
+
+
+DEFAULT_FAMILY = "ultralytics.detect"
+
+# The registry: one factory per training family. A new family is one entry here plus its adapter module.
+ADAPTERS: dict[str, Callable[[], TrainingAdapter]] = {DEFAULT_FAMILY: UltralyticsDetectAdapter}
 
 
 def adapter_for(family: str | None) -> TrainingAdapter:
     """The adapter for ``family``; ``None`` means the default family, Ultralytics detection."""
-    if family is None or family == "ultralytics.detect":
-        return UltralyticsDetectAdapter()
-    raise ValueError(f"unknown training family '{family}'")
+    factory = ADAPTERS.get(DEFAULT_FAMILY if family is None else family)
+    if factory is None:
+        raise ValueError(f"unknown training family '{family}'")
+    return factory()
