@@ -109,6 +109,9 @@ def _map_training_line(record: dict) -> tuple[str, str, dict] | None:
         return "info", "worker.output", {}
     if message.startswith("Worker finished successfully"):
         return "info", "worker.output", {}
+    # What the run is using, so a user can see the settings that were applied.
+    if message.startswith(("Device:", "GPU:", "Training settings:")):
+        return "info", "worker.output", {}
 
     epoch_head = _EPOCH_HEAD_RE.match(message)
     if epoch_head:
