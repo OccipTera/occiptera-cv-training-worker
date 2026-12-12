@@ -21,6 +21,14 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cvf_core.domain.training_results import (
+    MAX_EPOCH_POINTS,
+    downsample,
+    epoch_point,
+    metrics_series_document,
+)
+from training_worker.adapters import adapter_for
+
 SHARED_MEMORY_PER_WORKER = 1024 * 1024 * 1024
 
 
@@ -79,12 +87,13 @@ def _rebuild_images(source_video: dict, data_dir: Path, data_yaml: Path, scratch
 
 
 def _log(log_file: Path, run_id: str, message: str, level: str = "info",
-         percent: float | None = None, curated: bool = False) -> None:
+         percent: float | None = None, curated: bool = False, epoch_metrics: dict | None = None) -> None:
     """Append one JSONL record to the run's log file.
 
     ``curated`` marks the human-readable, high-level lines that the API is
     allowed to forward to its console and the client terminal. The key is
-    omitted when ``curated`` is false so older readers keep working.
+    omitted when ``curated`` is false so older readers keep working. ``epoch_metrics`` is a finished
+    epoch's point (``epoch`` plus contract metric ids), written as ``epochMetrics``.
     """
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -97,6 +106,8 @@ def _log(log_file: Path, run_id: str, message: str, level: str = "info",
         record["percent"] = round(float(percent), 2)
     if curated:
         record["curated"] = True
+    if epoch_metrics:
+        record["epochMetrics"] = epoch_metrics
     with log_file.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record) + "\n")
         stream.flush()
@@ -130,6 +141,8 @@ def _as_float(value) -> float | None:
 def _training_losses(trainer) -> dict[str, float]:
     values = getattr(trainer, "tloss", None)
     names = getattr(trainer, "loss_names", None)
+    if hasattr(values, "items"):  # Ultralytics 8.4 keeps the running losses as a name-to-value map
+        return {str(n): v for n, raw in values.items() if (v := _as_float(raw)) is not None}
     if values is None or names is None:
         return {}
     try:
@@ -159,6 +172,46 @@ def _learning_rates(trainer) -> dict[str, float]:
         for index, group in enumerate(groups)
         if (value := _as_float(group.get("lr"))) is not None
     }
+
+
+def _class_names(data_yaml: Path) -> list[str]:
+    """The class names ``data.yaml`` lists, in class-id order (it holds a list or an id-to-name map)."""
+    import yaml
+
+    names = (yaml.safe_load(data_yaml.read_text(encoding="utf-8")) or {}).get("names") or []
+    if isinstance(names, dict):
+        try:
+            names = [name for _, name in sorted(names.items(), key=lambda item: int(item[0]))]
+        except (TypeError, ValueError):
+            return []
+    return [str(name) for name in names]
+
+
+def _best_epoch(points: list[dict], metric_id: str) -> int | None:
+    """The epoch with the highest value of ``metric_id`` (the first of equals), or None when no point has it."""
+    candidates = [p for p in points if metric_id in p]
+    return max(candidates, key=lambda p: p[metric_id])["epoch"] if candidates else None
+
+
+def _write_results(out_dir: Path, adapter, points: list[dict], documents: list[dict]) -> list[str]:
+    """Write the metrics series, the adapter's documents and the ``results.json`` manifest into ``out_dir``.
+
+    Returns the document types written. The handler reads the manifest and nothing else.
+    """
+    from cvf_core.domain.training_contract import load_training_contract
+
+    best_id = load_training_contract().best
+    best_epoch = _best_epoch(points, best_id)
+    best_point = next((p for p in points if p["epoch"] == best_epoch), {})
+    final = {k: v for k, v in best_point.items() if k not in ("epoch", "boxLoss")}
+    series = metrics_series_document(downsample(points, MAX_EPOCH_POINTS, 20), final, best_epoch)
+    manifest = []
+    for document in [series, *documents]:
+        name = f"{document['type']}.json"
+        (out_dir / name).write_text(json.dumps(document), encoding="utf-8")
+        manifest.append({"type": document["type"], "file": name})
+    (out_dir / "results.json").write_text(json.dumps({"documents": manifest}), encoding="utf-8")
+    return [entry["type"] for entry in manifest]
 
 
 def _dataset_summary(data_dir: Path) -> tuple[dict[str, int], int]:
@@ -205,9 +258,6 @@ def main() -> None:
     run_id = request["run_id"]
     model_id = request.get("modelId", "yolov8n")
     task_type = request.get("task", "detect")
-    epochs = int(request.get("epochs", 50))
-    batch = int(request.get("batchSize", 16))
-    image_size = int(request.get("imgsz", 640))
 
     log_file = log_path
     log_file.unlink(missing_ok=True)
@@ -236,6 +286,22 @@ def main() -> None:
     data_dir: Path | None = None
     model_dir: Path | None = None
     try:
+        family = request.get("family")
+        adapter = adapter_for(family)
+        if "parameters" in request:
+            from cvf_core.domain.training_contract import load_training_contract, validate_parameters
+
+            parameters = validate_parameters(load_training_contract(), adapter.family, request["parameters"])
+        else:
+            parameters = {
+                "epochs": int(request.get("epochs", 50)),
+                "batchSize": int(request.get("batchSize", 16)),
+                "imageSize": int(request.get("imgsz", 640)),
+            }
+        epochs = parameters.get("epochs", 50)
+        batch = parameters.get("batchSize", 16)
+        image_size = parameters.get("imageSize", 640)
+        framework_args = adapter.framework_args(parameters)
         from cvf_core.blob import StagingArea, keys
         from cvf_core.settings import load_worker_settings
         from cvf_core.worker.artifacts import worker_blob_client
@@ -309,11 +375,17 @@ def main() -> None:
         )
         if device == "cuda":
             _log(log_file, run_id, f"GPU: {torch.cuda.get_device_name(0)}", curated=True)
+        learning_rate = parameters.get("learningRate", "auto")
+        augmentation = parameters.get("augmentation", "standard")
+        patience = parameters.get("patience")
         _log(
             log_file,
             run_id,
             f"Training settings: epochs={epochs}, image size={image_size}, batch={batch}, "
-            f"workers={workers}, pretrained=True, mixed precision={amp}, optimizer=auto.",
+            f"learning rate={learning_rate}, augmentation={augmentation}, "
+            f"early stopping={'off' if patience is None else patience}, "
+            f"workers={workers}, pretrained=True, mixed precision={amp}, "
+            f"optimizer={framework_args['optimizer']}.",
             curated=True,
         )
 
@@ -332,6 +404,9 @@ def main() -> None:
         epoch_state = {"done": 0}
         progress_state = {"epoch_started": time.monotonic(), "last_batch_log": 0}
         final_metrics: dict[str, float] = {}
+        class_names = _class_names(data_yaml)
+        epoch_points: list[dict] = []
+        result_documents: list[dict] = []
 
         def on_fit_epoch_end(trainer) -> None:
             completed = max(epoch_state["done"] + 1, int(getattr(trainer, "epoch", -1)) + 1)
@@ -359,6 +434,13 @@ def main() -> None:
                 if name in epoch_details:
                     final_metrics[f"val_{name.replace('-', '_')}"] = epoch_details[name]
             epoch_details.update(_learning_rates(trainer))
+            logged_epoch = min(completed, actual_total)
+            point = None
+            if not epoch_points or logged_epoch > epoch_points[-1]["epoch"]:
+                # The final validation of best.pt fires this callback once more; only the first report of an epoch counts.
+                point = epoch_point(logged_epoch, adapter.epoch_metrics(trainer))
+                epoch_points.append(point)
+                del epoch_points[:-MAX_EPOCH_POINTS]
             elapsed = time.monotonic() - progress_state["epoch_started"]
             detail_text = ", ".join(
                 f"{name} {value:.4f}" for name, value in epoch_details.items()
@@ -370,7 +452,14 @@ def main() -> None:
                 f"{elapsed:.1f}s{suffix}",
                 percent=percent,
                 curated=True,
+                epoch_metrics=point,
             )
+
+        def on_train_end(trainer) -> None:
+            # The final validation of best.pt has run: its confusion matrix is on the trainer's validator.
+            result_documents.extend(adapter.result_documents(trainer, class_names))
+            if not result_documents:
+                _log(log_file, run_id, "No confusion matrix is available for this run.", curated=True)
 
         def on_train_epoch_start(trainer) -> None:
             epoch = int(getattr(trainer, "epoch", epoch_state["done"]))
@@ -457,6 +546,7 @@ def main() -> None:
         model.add_callback("on_val_start", on_val_start)
         model.add_callback("on_val_end", on_val_end)
         model.add_callback("on_model_save", on_model_save)
+        model.add_callback("on_train_end", on_train_end)
 
         _log(
             log_file, run_id,
@@ -465,19 +555,16 @@ def main() -> None:
         )
         results = model.train(
             data=str(data_yaml),
-            epochs=epochs,
-            imgsz=image_size,
-            batch=batch,
             project=str(model_dir),
             name=run_id,
             exist_ok=True,
             pretrained=True,
             device=device,
             workers=workers,
-            optimizer="auto",
             amp=amp,
             verbose=False,
             save=True,
+            **framework_args,
         )
 
         _log(log_file, run_id, "Training epochs finished; locating the best checkpoint.", curated=True)
@@ -506,6 +593,11 @@ def main() -> None:
             handed_over = Path(str(weights_out)) / "best.pt"
             shutil.copy2(stable, handed_over)
             best_weights_file = str(handed_over)
+            if epoch_points:
+                try:
+                    _write_results(Path(str(weights_out)), adapter, epoch_points, result_documents)
+                except Exception as exc:  # noqa: BLE001 - the weights are what matters; the results are optional
+                    _log(log_file, run_id, f"The result documents could not be written: {exc}", level="warn", curated=True)
             _log(log_file, run_id, "Best checkpoint saved; uploading it next.", curated=True)
         else:
             if staging is None:
