@@ -130,6 +130,13 @@ def test_epoch_metrics_map_the_ultralytics_names():
     }
 
 
+def test_epoch_metrics_read_losses_kept_as_a_name_to_value_map():
+    trainer = _trainer()
+    trainer.tloss = {"box_loss": 0.7, "cls_loss": 0.6, "dfl_loss": 0.5}
+    values = UltralyticsDetectAdapter().epoch_metrics(trainer)
+    assert values["trainBoxLoss"] == 0.7 and values["trainClsLoss"] == 0.6
+
+
 def test_epoch_metrics_skip_what_the_trainer_did_not_report():
     adapter = UltralyticsDetectAdapter()
     assert adapter.epoch_metrics(SimpleNamespace()) == {}

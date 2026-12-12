@@ -114,6 +114,8 @@ def _as_float(value) -> float | None:
 
 
 def _named_values(values, names) -> dict[str, float]:
+    if hasattr(values, "items"):  # Ultralytics 8.4 keeps the running losses as a name-to-value map
+        return {str(n): v for n, raw in values.items() if (v := _as_float(raw)) is not None}
     if values is None or names is None:
         return {}
     try:
