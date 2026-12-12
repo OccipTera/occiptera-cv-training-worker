@@ -4,9 +4,13 @@ No Ultralytics, no network: the adapters map plain dictionaries. The shared test
 every adapter in ``ADAPTERS``; #169 extends that list and the shared tests follow.
 """
 
+import json
+from types import SimpleNamespace
+
 import pytest
 
 from cvf_core.domain.training_contract import load_training_contract
+from cvf_core.domain.training_results import parse_result_document
 from training_worker.adapters import adapter_for
 from training_worker.adapters.base import TrainingAdapter
 from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
@@ -84,9 +88,76 @@ def test_adapter_for_resolves_the_family():
         adapter_for("nope")
 
 
-def test_epoch_metrics_and_result_documents_are_not_implemented_yet():
+class _Matrix:
+    """Stands in for the numpy matrix Ultralytics keeps: ``.T`` and ``.tolist()``."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    @property
+    def T(self):  # noqa: N802 - numpy's name
+        return _Matrix([list(column) for column in zip(*self.rows)])
+
+    def tolist(self):
+        return self.rows
+
+
+def _trainer(matrix=None):
+    return SimpleNamespace(
+        tloss=[0.1, 0.2, 0.3],
+        loss_names=["box_loss", "cls_loss", "dfl_loss"],
+        metrics={
+            "metrics/precision(B)": 0.8, "metrics/recall(B)": 0.7, "metrics/mAP50(B)": 0.75,
+            "metrics/mAP50-95(B)": 0.5, "val/box_loss": 0.4, "val/cls_loss": 0.5, "val/dfl_loss": 0.6,
+        },
+        validator=SimpleNamespace(confusion_matrix=None if matrix is None else SimpleNamespace(matrix=matrix)),
+    )
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda adapter: adapter.family)
+def test_every_epoch_metric_id_is_in_the_contract(adapter):
+    contract = load_training_contract()
+    values = adapter.epoch_metrics(_trainer())
+    assert values and set(values) <= set(contract.metric_ids)
+    assert {m.id for m in contract.metrics_for(adapter.family)} == set(values)
+
+
+def test_epoch_metrics_map_the_ultralytics_names():
+    values = UltralyticsDetectAdapter().epoch_metrics(_trainer())
+    assert values == {
+        "trainBoxLoss": 0.1, "trainClsLoss": 0.2, "valBoxLoss": 0.4, "valClsLoss": 0.5,
+        "precision": 0.8, "recall": 0.7, "map50": 0.75, "map5095": 0.5,
+    }
+
+
+def test_epoch_metrics_skip_what_the_trainer_did_not_report():
     adapter = UltralyticsDetectAdapter()
-    with pytest.raises(NotImplementedError):
-        adapter.epoch_metrics(None)
-    with pytest.raises(NotImplementedError):
-        adapter.result_documents(None, [])
+    assert adapter.epoch_metrics(SimpleNamespace()) == {}
+    assert adapter.epoch_metrics(SimpleNamespace(tloss=None, loss_names=None, metrics={"metrics/recall(B)": 0.3})) == {"recall": 0.3}
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda adapter: adapter.family)
+def test_every_result_document_parses(adapter):
+    contract = load_training_contract()
+    # Ultralytics: matrix[predicted][true], background last. Two real classes, three rows.
+    documents = adapter.result_documents(_trainer(_Matrix([[5.0, 1.0, 0.0], [2.0, 4.0, 0.0], [3.0, 0.0, 0.0]])), ["car", "bus"])
+    assert documents
+    for document in documents:
+        assert parse_result_document(contract, document["type"], json.dumps(document).encode()) == document
+
+
+def test_the_confusion_matrix_is_transposed_to_true_by_predicted():
+    (document,) = UltralyticsDetectAdapter().result_documents(
+        _trainer(_Matrix([[5.0, 1.0, 0.0], [2.0, 4.0, 0.0], [3.0, 0.0, 0.0]])), ["car", "bus"]
+    )
+    assert document["classes"] == ["car", "bus", "background"]
+    # matrix[0][1] counted a car predicted on a true bus; after the transpose it sits in row 'bus', column 'car'.
+    assert document["matrix"] == [[5, 2, 3], [1, 4, 0], [0, 0, 0]]
+
+
+def test_no_confusion_matrix_means_no_document():
+    adapter = UltralyticsDetectAdapter()
+    assert adapter.result_documents(_trainer(), ["car"]) == []
+    assert adapter.result_documents(SimpleNamespace(), ["car"]) == []
+    # a matrix whose size does not match the class names is not guessed at
+    assert adapter.result_documents(_trainer(_Matrix([[1.0, 0.0], [0.0, 0.0]])), ["car", "bus"]) == []

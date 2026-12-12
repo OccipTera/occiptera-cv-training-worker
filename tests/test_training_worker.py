@@ -8,11 +8,27 @@ import pytest
 from training_worker.train_yolo import _select_dataloader_workers, main
 
 
-def _run_worker(tmp_path, monkeypatch, worker_env, request):
+class _Matrix:
+    """A numpy-like matrix: ``.T`` and ``.tolist()``."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    @property
+    def T(self):  # noqa: N802 - numpy's name
+        return _Matrix([list(column) for column in zip(*self.rows)])
+
+    def tolist(self):
+        return self.rows
+
+
+def _run_worker(tmp_path, monkeypatch, worker_env, request, matrix=None, epochs_run=None):
     """Run the worker's main() over a fake torch/ultralytics and a request file.
 
     Returns ``(recorded, result, records, exit_code)``: what ``model.train`` received, the result
     payload, the log records and the ``SystemExit`` code (``None`` when main() returned).
+    ``matrix`` is the confusion matrix the fake validator holds (none by default); ``epochs_run`` is how many epochs
+    the fake trains (None: one report of a 2-epoch run; a number: that many, then the final validation of best.pt reports once more, as Ultralytics does).
     ``recorded`` has no ``train_options`` when the run fails before training starts.
     """
     from cvf_core.blob import keys
@@ -30,7 +46,7 @@ def _run_worker(tmp_path, monkeypatch, worker_env, request):
         (data_dir / "labels" / split).mkdir(parents=True)
         (data_dir / "images" / split / "frame.jpg").write_bytes(b"image")
         (data_dir / "labels" / split / "frame.txt").write_text("0 0.5 0.5 0.2 0.2\n")
-    (data_dir / "data.yaml").write_text("path: .\ntrain: images/train\nval: images/val\n")
+    (data_dir / "data.yaml").write_text("path: .\ntrain: images/train\nval: images/val\nnames:\n  0: car\n  1: bus\n")
     worker_env.staging.publish_directory(
         settings.blob.training_container, input_prefix, data_dir
     )
@@ -75,7 +91,22 @@ def _run_worker(tmp_path, monkeypatch, worker_env, request):
             self.callbacks["on_train_batch_end"](trainer)
             self.callbacks["on_val_start"](trainer)
             self.callbacks["on_val_end"](trainer)
-            self.callbacks["on_fit_epoch_end"](trainer)
+            trainer.validator = SimpleNamespace(
+                confusion_matrix=None if matrix is None else SimpleNamespace(matrix=matrix)
+            )
+            if epochs_run is None:
+                self.callbacks["on_fit_epoch_end"](trainer)
+            else:
+                for index in range(epochs_run):
+                    trainer.epoch = index
+                    trainer.epochs = epochs_run
+                    trainer.tloss = [0.5 - 0.1 * index, 0.456, 0.789]
+                    trainer.metrics["metrics/mAP50-95(B)"] = 0.2 + 0.1 * index
+                    self.callbacks["on_fit_epoch_end"](trainer)
+                # Ultralytics validates best.pt once more and reports it as one more epoch.
+                trainer.epoch = epochs_run
+                self.callbacks["on_fit_epoch_end"](trainer)
+            self.callbacks["on_train_end"](trainer)
             return SimpleNamespace(save_dir=save_dir)
 
     class FakeCuda:
@@ -501,3 +532,66 @@ def test_rebuild_images_refuses_a_video_that_changed_after_it_was_checked(tmp_pa
             data_dir, data_yaml, scratch, blob, tmp_path / "log.jsonl", "train-x",
         )
     assert not (data_dir / "images").exists()
+
+
+def _worker_request(worker_env, run_id, **extra):
+    from cvf_core.blob import keys
+
+    settings = worker_env.settings
+    return {
+        "run_id": run_id,
+        "data_container": settings.blob.training_container,
+        "data_prefix": keys.training_key(run_id, "input/"),
+        "artifact_container": settings.blob.training_container,
+        "artifact_key": keys.training_key(run_id, "models/best.pt"),
+        "modelId": "yolo26n", "task": "detect", "epochs": 3, "batchSize": 4, "imgsz": 640,
+        **extra,
+    }
+
+
+def test_an_epoch_record_carries_the_neutral_metrics(tmp_path, monkeypatch, worker_env):
+    _, result, records, _ = _run_worker(tmp_path, monkeypatch, worker_env, _worker_request(worker_env, "train-epoch-metrics"))
+
+    assert result["status"] == "completed"
+    (point,) = [r["epochMetrics"] for r in records if "epochMetrics" in r]
+    assert point == {
+        "epoch": 1, "trainBoxLoss": 0.123, "trainClsLoss": 0.456, "valBoxLoss": 0.2, "valClsLoss": 0.3,
+        "precision": 0.8, "recall": 0.7, "map50": 0.75, "map5095": 0.5, "boxLoss": 0.123,
+    }
+    # the human sentence stays
+    assert any("Epoch 1/2 completed in" in r["message"] and "train box_loss 0.1230" in r["message"] for r in records)
+
+
+def test_results_are_written_beside_the_weights(tmp_path, monkeypatch, worker_env):
+    out_dir = tmp_path / "handed-over"
+    matrix = _Matrix([[3.0, 1.0, 0.0], [0.0, 4.0, 2.0], [1.0, 0.0, 0.0]])
+    request = _worker_request(worker_env, "train-results-out", local_model_dir=str(out_dir))
+    _, result, records, _ = _run_worker(tmp_path, monkeypatch, worker_env, request, matrix=matrix, epochs_run=3)
+
+    assert result["status"] == "completed"
+    manifest = json.loads((out_dir / "results.json").read_text())
+    assert manifest == {"documents": [
+        {"type": "metrics-series", "file": "metrics-series.json"},
+        {"type": "confusion-matrix", "file": "confusion-matrix.json"},
+    ]}
+    series = json.loads((out_dir / "metrics-series.json").read_text())
+    # the extra report of the final validation is not a fourth epoch
+    assert [p["epoch"] for p in series["epochs"]] == [1, 2, 3]
+    assert series["bestEpoch"] == 3 and series["final"]["map5095"] == 0.4
+    assert "boxLoss" not in series["epochs"][0]
+    cm = json.loads((out_dir / "confusion-matrix.json").read_text())
+    assert cm["classes"] == ["car", "bus", "background"]
+    assert cm["matrix"] == [[3, 0, 1], [1, 4, 0], [0, 2, 0]]
+
+
+def test_a_run_without_a_confusion_matrix_writes_only_the_series(tmp_path, monkeypatch, worker_env):
+    out_dir = tmp_path / "handed-over"
+    request = _worker_request(worker_env, "train-no-matrix", local_model_dir=str(out_dir))
+    _, result, records, _ = _run_worker(tmp_path, monkeypatch, worker_env, request, matrix=None, epochs_run=2)
+
+    assert result["status"] == "completed"
+    assert json.loads((out_dir / "results.json").read_text()) == {
+        "documents": [{"type": "metrics-series", "file": "metrics-series.json"}]
+    }
+    assert not (out_dir / "confusion-matrix.json").exists()
+    assert any("No confusion matrix" in r["message"] for r in records)

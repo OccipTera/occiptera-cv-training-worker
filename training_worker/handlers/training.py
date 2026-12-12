@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import signal
 import subprocess
 import tempfile
@@ -19,17 +18,21 @@ import time
 from pathlib import Path
 
 from cvf_core.domain.training_errors import classify_training_error
+from cvf_core.domain.training_results import (
+    LIVE_POINTS,
+    MAX_DOCUMENT_BYTES,
+    MAX_EPOCH_POINTS,
+    downsample,
+    parse_result_document,
+)
 from cvf_core.worker.children import child_command
 from cvf_core.worker.events import legacy_sink
 from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
 from training_worker import training_service as legacy
-from training_worker.training_metrics import parse_epoch_metrics
 
 KILL_GRACE_SECONDS = 15
 POLL_SECONDS = 1.0
-MAX_METRIC_POINTS = 1000
-
-_EPOCH_COMPLETED = re.compile(r"Epoch\s+(\d+)\s*/\s*(\d+)\s+completed", re.IGNORECASE)
+RESULTS_MANIFEST = "results.json"
 
 
 def run_training(ctx: RunContext) -> dict:
@@ -57,7 +60,8 @@ def _run_training(ctx: RunContext) -> dict:
         request["local_data_dir"] = str(data_dir)
         _fetch_source_video(request, scratch_dir, run_id)
         # The training process touches no storage: it leaves the best weights here and this handler uploads them.
-        request["local_model_dir"] = str(scratch_dir / "model-out")
+        model_out = scratch_dir / "model-out"
+        request["local_model_dir"] = str(model_out)
         request_file.write_text(json.dumps(request), encoding="utf-8")
         ctx.emit({
             "scope": "training", "type": "log", "level": "info", "event": "training.prepared",
@@ -93,10 +97,12 @@ def _run_training(ctx: RunContext) -> dict:
             raise Cancelled()
         if status == "completed" or (status is None and process.returncode == 0):
             _publish_weights(request, run_id, result)
+            uploaded = _publish_results(request, run_id, model_out)
             return {
                 "modelPath": result.get("modelPath"),
-                "metrics": metrics,
+                "metrics": downsample(metrics, LIVE_POINTS, 20),
                 "metrics_final": result.get("metrics"),
+                "results": uploaded,
             }
         # The raw error may hold paths or internals: log it here, send only a
         # categorised message to the API.
@@ -211,8 +217,62 @@ def legacy_blob_client():
     return tracking_service._blob_client()
 
 
+def _publish_results(request: dict, run_id: str, out_dir: Path) -> list[str]:
+    """Upload the result documents the training process listed in its manifest; return the types uploaded.
+
+    The manifest and the documents are data from the training process (on a user's machine, from anyone):
+    each file is read from ``out_dir`` only, checked by core's ``parse_result_document`` and written to the
+    key the run id and the type dictate. A document that fails any step is logged and left out; the run, whose
+    weights are already published, is not failed by it.
+    """
+    from cvf_core.blob import StagingArea, keys
+    from cvf_core.domain.training_contract import load_training_contract
+    from cvf_core.settings import load_worker_settings
+
+    try:
+        listed = json.loads((out_dir / RESULTS_MANIFEST).read_text(encoding="utf-8")).get("documents", [])
+    except (OSError, ValueError, AttributeError):
+        return []
+    container = str(request.get("artifact_container") or request.get("data_container") or "")
+    if not container or not isinstance(listed, list):
+        return []
+    contract = load_training_contract()
+    staging = StagingArea(legacy_blob_client(), load_worker_settings())
+    uploaded: list[str] = []
+    for entry in listed:
+        doc_type = entry.get("type") if isinstance(entry, dict) else None
+        name = entry.get("file") if isinstance(entry, dict) else None
+        try:
+            if not isinstance(doc_type, str) or not isinstance(name, str) or Path(name).name != name or doc_type in uploaded:
+                raise ValueError("the manifest entry is not usable")
+            path = out_dir / name
+            if path.stat().st_size > MAX_DOCUMENT_BYTES:
+                raise ValueError("the document is too large")
+            if parse_result_document(contract, doc_type, path.read_bytes()) is None:
+                raise ValueError("the document does not fit its type")
+            staging.publish_file(container, keys.training_results_key(run_id, doc_type), path)
+        except Exception as exc:  # noqa: BLE001 - a result document never fails a run whose weights are published
+            print(f"[training {run_id}] result document {str(doc_type)[:40]!r} left out: {type(exc).__name__}", flush=True)
+            continue
+        uploaded.append(doc_type)
+    return uploaded
+
+
+def _live_points(metrics: list[dict]) -> list[dict]:
+    """The points a heartbeat carries: at most ``LIVE_POINTS`` of them, each in the shortest form.
+
+    The API keeps heartbeat details only up to 24,000 bytes and the design budgets 15,000 for these points, so a
+    live point has 4 decimals and leaves out the legacy ``boxLoss`` (it repeats ``trainBoxLoss``, and the final
+    result still carries it). The documents keep the full values.
+    """
+    return [
+        {k: round(v, 4) if isinstance(v, float) else v for k, v in point.items() if k != "boxLoss"}
+        for point in downsample(metrics, LIVE_POINTS, 20)
+    ]
+
+
 def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent) -> float:
-    """Forward new log lines to NATS, collect epoch metrics, report progress."""
+    """Forward new log lines to NATS, collect each epoch's metrics, report progress."""
     legacy._tail_training_log(run_id, log_file, tenant_id, tail_state)
     # Re-read the structured records once more for progress/metrics. The tail
     # helper advances its own offset, so track a separate one here.
@@ -231,23 +291,16 @@ def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent)
                 value = record.get("percent")
                 if isinstance(value, (int, float)):
                     percent = max(percent, float(value))
-                message = str(record.get("message", ""))
-                if record.get("curated") and _EPOCH_COMPLETED.search(message):
-                    point = _epoch_metrics(message)
-                    if point and (not metrics or metrics[-1]["epoch"] != point["epoch"]):
+                point = record.get("epochMetrics")
+                if isinstance(point, dict) and isinstance(point.get("epoch"), int):
+                    if not metrics or metrics[-1]["epoch"] < point["epoch"]:
                         metrics.append(point)
-                        del metrics[:-MAX_METRIC_POINTS]
+                        del metrics[:-MAX_EPOCH_POINTS]
         tail_state["report_offset"] = offset
     except OSError:
         pass
-    ctx.report("training", min(percent, 99.0), details={"metrics": metrics})
+    ctx.report("training", min(percent, 99.0), details={"metrics": _live_points(metrics)})
     return percent
-
-
-def _epoch_metrics(message: str) -> dict | None:
-    # Same parser as the API (the chart shape is unchanged), without importing
-    # the API's services package.
-    return parse_epoch_metrics(message)
 
 
 def _read_result(result_file: Path) -> dict:
