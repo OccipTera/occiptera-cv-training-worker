@@ -21,6 +21,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from training_worker.adapters import adapter_for
+
 SHARED_MEMORY_PER_WORKER = 1024 * 1024 * 1024
 
 
@@ -205,9 +207,6 @@ def main() -> None:
     run_id = request["run_id"]
     model_id = request.get("modelId", "yolov8n")
     task_type = request.get("task", "detect")
-    epochs = int(request.get("epochs", 50))
-    batch = int(request.get("batchSize", 16))
-    image_size = int(request.get("imgsz", 640))
 
     log_file = log_path
     log_file.unlink(missing_ok=True)
@@ -236,6 +235,22 @@ def main() -> None:
     data_dir: Path | None = None
     model_dir: Path | None = None
     try:
+        family = request.get("family")
+        adapter = adapter_for(family)
+        if "parameters" in request:
+            from cvf_core.domain.training_contract import load_training_contract, validate_parameters
+
+            parameters = validate_parameters(load_training_contract(), adapter.family, request["parameters"])
+        else:
+            parameters = {
+                "epochs": int(request.get("epochs", 50)),
+                "batchSize": int(request.get("batchSize", 16)),
+                "imageSize": int(request.get("imgsz", 640)),
+            }
+        epochs = parameters.get("epochs", 50)
+        batch = parameters.get("batchSize", 16)
+        image_size = parameters.get("imageSize", 640)
+        framework_args = adapter.framework_args(parameters)
         from cvf_core.blob import StagingArea, keys
         from cvf_core.settings import load_worker_settings
         from cvf_core.worker.artifacts import worker_blob_client
@@ -309,11 +324,17 @@ def main() -> None:
         )
         if device == "cuda":
             _log(log_file, run_id, f"GPU: {torch.cuda.get_device_name(0)}", curated=True)
+        learning_rate = parameters.get("learningRate", "auto")
+        augmentation = parameters.get("augmentation", "standard")
+        patience = parameters.get("patience")
         _log(
             log_file,
             run_id,
             f"Training settings: epochs={epochs}, image size={image_size}, batch={batch}, "
-            f"workers={workers}, pretrained=True, mixed precision={amp}, optimizer=auto.",
+            f"learning rate={learning_rate}, augmentation={augmentation}, "
+            f"early stopping={'off' if patience is None else patience}, "
+            f"workers={workers}, pretrained=True, mixed precision={amp}, "
+            f"optimizer={framework_args['optimizer']}.",
             curated=True,
         )
 
@@ -465,19 +486,16 @@ def main() -> None:
         )
         results = model.train(
             data=str(data_yaml),
-            epochs=epochs,
-            imgsz=image_size,
-            batch=batch,
             project=str(model_dir),
             name=run_id,
             exist_ok=True,
             pretrained=True,
             device=device,
             workers=workers,
-            optimizer="auto",
             amp=amp,
             verbose=False,
             save=True,
+            **framework_args,
         )
 
         _log(log_file, run_id, "Training epochs finished; locating the best checkpoint.", curated=True)

@@ -8,11 +8,22 @@ import pytest
 from training_worker.train_yolo import _select_dataloader_workers, main
 
 
-def test_worker_preserves_training_options_and_emits_migrated_logs(
-    tmp_path, monkeypatch, capsys, worker_env
-):
+def _run_worker(tmp_path, monkeypatch, worker_env, request):
+    """Run the worker's main() over a fake torch/ultralytics and a request file.
+
+    Returns ``(recorded, result, records, exit_code)``: what ``model.train`` received, the result
+    payload, the log records and the ``SystemExit`` code (``None`` when main() returned).
+    ``recorded`` has no ``train_options`` when the run fails before training starts.
+    """
     from cvf_core.blob import keys
 
+    settings = worker_env.settings
+    monkeypatch.setattr(
+        "cvf_core.blob.build_blob_client", lambda _: worker_env.blob_client
+    )
+    run_id = request["run_id"]
+    input_prefix = keys.training_key(run_id, "input/")
+    artifact_key = keys.training_key(run_id, "models/best.pt")
     data_dir = tmp_path / "dataset"
     for split in ("train", "val"):
         (data_dir / "images" / split).mkdir(parents=True)
@@ -20,34 +31,9 @@ def test_worker_preserves_training_options_and_emits_migrated_logs(
         (data_dir / "images" / split / "frame.jpg").write_bytes(b"image")
         (data_dir / "labels" / split / "frame.txt").write_text("0 0.5 0.5 0.2 0.2\n")
     (data_dir / "data.yaml").write_text("path: .\ntrain: images/train\nval: images/val\n")
-
-    container = worker_env
-    settings = container.settings
-    monkeypatch.setattr(
-        "cvf_core.blob.build_blob_client", lambda _: container.blob_client
-    )
-    run_id = "train-worker-test"
-    input_prefix = keys.training_key(run_id, "input/")
-    artifact_key = keys.training_key(run_id, "models/best.pt")
-    container.staging.publish_directory(
+    worker_env.staging.publish_directory(
         settings.blob.training_container, input_prefix, data_dir
     )
-    expected_data_dir = Path(settings.upload_dir) / "training" / run_id / "data"
-    request_file = tmp_path / "request.json"
-    result_file = tmp_path / "result.json"
-    log_file = tmp_path / "worker.jsonl"
-    request_file.write_text(json.dumps({
-        "run_id": run_id,
-        "data_container": settings.blob.training_container,
-        "data_prefix": input_prefix,
-        "artifact_container": settings.blob.training_container,
-        "artifact_key": artifact_key,
-        "modelId": "yolo26n",
-        "task": "detect",
-        "epochs": 2,
-        "batchSize": 4,
-        "imgsz": 960,
-    }))
 
     recorded = {}
 
@@ -104,11 +90,47 @@ def test_worker_preserves_training_options_and_emits_migrated_logs(
         "training_worker.train_yolo.shutil.disk_usage",
         lambda _: SimpleNamespace(total=8 * 1024 ** 3),
     )
+    request_file = tmp_path / "request.json"
+    result_file = tmp_path / "result.json"
+    log_file = tmp_path / "worker.jsonl"
+    request_file.write_text(json.dumps(request))
     monkeypatch.setattr(sys, "argv", [
         "train_yolo.py", str(request_file), str(result_file), str(log_file)
     ])
 
-    main()
+    exit_code = None
+    try:
+        main()
+    except SystemExit as exc:
+        exit_code = exc.code
+    result = json.loads(result_file.read_text())
+    records = [json.loads(line) for line in log_file.read_text().splitlines()]
+    return recorded, result, records, exit_code
+
+
+def test_worker_preserves_training_options_and_emits_migrated_logs(
+    tmp_path, monkeypatch, capsys, worker_env
+):
+    from cvf_core.blob import keys
+
+    container = worker_env
+    settings = container.settings
+    run_id = "train-worker-test"
+    input_prefix = keys.training_key(run_id, "input/")
+    artifact_key = keys.training_key(run_id, "models/best.pt")
+    expected_data_dir = Path(settings.upload_dir) / "training" / run_id / "data"
+    recorded, result, records, _ = _run_worker(tmp_path, monkeypatch, worker_env, {
+        "run_id": run_id,
+        "data_container": settings.blob.training_container,
+        "data_prefix": input_prefix,
+        "artifact_container": settings.blob.training_container,
+        "artifact_key": artifact_key,
+        "modelId": "yolo26n",
+        "task": "detect",
+        "epochs": 2,
+        "batchSize": 4,
+        "imgsz": 960,
+    })
     console_output = capsys.readouterr().out
 
     options = recorded["train_options"]
@@ -118,7 +140,6 @@ def test_worker_preserves_training_options_and_emits_migrated_logs(
     assert options["epochs"] == 2
     assert options["batch"] == 4
     assert options["workers"] == 4
-    result = json.loads(result_file.read_text())
     assert result["status"] == "completed"
     assert result["modelPath"] == (
         f"blob://{settings.blob.training_container}/{artifact_key}"
@@ -134,7 +155,6 @@ def test_worker_preserves_training_options_and_emits_migrated_logs(
         "val_mAP50_95": 0.5,
     }
 
-    records = [json.loads(line) for line in log_file.read_text().splitlines()]
     messages = [record["message"] for record in records]
     assert any("1 training images, 1 validation images, 1 labeled classes" in item for item in messages)
     assert any("pretrained=True" in item and "image size=960" in item for item in messages)
@@ -144,6 +164,207 @@ def test_worker_preserves_training_options_and_emits_migrated_logs(
     assert any("Training completed. Results saved to:" in item for item in messages)
     assert all(record.get("curated") is True for record in records)
     assert '"message": "Epoch 1/2: batch 1/2' in console_output
+
+
+def test_worker_passes_exactly_the_legacy_arguments_to_model_train(
+    tmp_path, monkeypatch, worker_env
+):
+    """A request with only the legacy keys trains exactly as before: the same argument set."""
+    from cvf_core.blob import keys
+
+    settings = worker_env.settings
+    run_id = "train-worker-legacy-options"
+    input_prefix = keys.training_key(run_id, "input/")
+    artifact_key = keys.training_key(run_id, "models/best.pt")
+    recorded, result, _, exit_code = _run_worker(tmp_path, monkeypatch, worker_env, {
+        "run_id": run_id,
+        "data_container": settings.blob.training_container,
+        "data_prefix": input_prefix,
+        "artifact_container": settings.blob.training_container,
+        "artifact_key": artifact_key,
+        "modelId": "yolo26n",
+        "task": "detect",
+        "epochs": 2,
+        "batchSize": 4,
+        "imgsz": 960,
+    })
+
+    assert result["status"] == "completed"
+    assert exit_code is None
+    scratch = Path(settings.upload_dir) / "training" / run_id
+    assert recorded["train_options"] == {
+        "data": str(scratch / "data" / "data.yaml"),
+        "epochs": 2,
+        "imgsz": 960,
+        "batch": 4,
+        "project": str(scratch / "models"),
+        "name": run_id,
+        "exist_ok": True,
+        "pretrained": True,
+        "device": "cpu",
+        "workers": 4,
+        "optimizer": "auto",
+        "amp": False,
+        "verbose": False,
+        "save": True,
+    }
+
+
+def test_worker_passes_the_neutral_parameters_to_model_train(
+    tmp_path, monkeypatch, worker_env
+):
+    """A request with neutral parameters reaches model.train through the adapter."""
+    from cvf_core.blob import keys
+
+    settings = worker_env.settings
+    run_id = "train-worker-parameters"
+    input_prefix = keys.training_key(run_id, "input/")
+    artifact_key = keys.training_key(run_id, "models/best.pt")
+    recorded, result, records, _ = _run_worker(tmp_path, monkeypatch, worker_env, {
+        "run_id": run_id,
+        "data_container": settings.blob.training_container,
+        "data_prefix": input_prefix,
+        "artifact_container": settings.blob.training_container,
+        "artifact_key": artifact_key,
+        "modelId": "yolo26n",
+        "task": "detect",
+        "parameters": {
+            "epochs": 3,
+            "batchSize": 8,
+            "imageSize": 320,
+            "learningRate": 0.01,
+            "augmentation": "strong",
+            "patience": 5,
+        },
+    })
+
+    assert result["status"] == "completed"
+    options = recorded["train_options"]
+    assert options["epochs"] == 3
+    assert options["batch"] == 8
+    assert options["imgsz"] == 320
+    assert options["lr0"] == 0.01
+    assert options["optimizer"] == "SGD"
+    assert options["degrees"] == 10
+    assert options["scale"] == 0.7
+    assert options["mixup"] == 0.15
+    assert options["patience"] == 5
+    messages = [record["message"] for record in records]
+    assert any(
+        "epochs=3" in item and "image size=320" in item and "batch=8" in item
+        and "learning rate=0.01" in item and "augmentation=strong" in item
+        and "early stopping=5" in item and "optimizer=SGD" in item
+        for item in messages
+    )
+
+
+@pytest.mark.parametrize(
+    ("augmentation", "expected"),
+    [
+        ("off", {"hsv_h": 0, "hsv_s": 0, "hsv_v": 0, "degrees": 0, "translate": 0,
+                 "scale": 0, "fliplr": 0, "mosaic": 0, "mixup": 0}),
+        ("light", {"hsv_h": 0.0075, "hsv_s": 0.35, "hsv_v": 0.2, "translate": 0.05,
+                   "scale": 0.25, "fliplr": 0.5, "mosaic": 0.5}),
+    ],
+)
+def test_worker_passes_the_augmentation_level_to_model_train(
+    tmp_path, monkeypatch, worker_env, augmentation, expected
+):
+    from cvf_core.blob import keys
+
+    settings = worker_env.settings
+    run_id = f"train-worker-augmentation-{augmentation}"
+    input_prefix = keys.training_key(run_id, "input/")
+    artifact_key = keys.training_key(run_id, "models/best.pt")
+    recorded, result, _, _ = _run_worker(tmp_path, monkeypatch, worker_env, {
+        "run_id": run_id,
+        "data_container": settings.blob.training_container,
+        "data_prefix": input_prefix,
+        "artifact_container": settings.blob.training_container,
+        "artifact_key": artifact_key,
+        "modelId": "yolo26n",
+        "task": "detect",
+        "parameters": {"augmentation": augmentation},
+    })
+
+    assert result["status"] == "completed"
+    options = recorded["train_options"]
+    for key, value in expected.items():
+        assert options[key] == value
+    # Only the keys present in the request are mapped: the run leaves the rest to the framework.
+    assert "epochs" not in options
+    assert "batch" not in options
+    assert "imgsz" not in options
+    assert options["optimizer"] == "auto"
+    assert options["data"].endswith("data.yaml")
+    assert options["name"] == run_id
+
+
+@pytest.mark.parametrize(
+    ("parameters", "error"),
+    [
+        ({"learningRate": 5}, "learningRate"),
+        ({"bogus": 1}, "bogus"),
+    ],
+)
+def test_worker_fails_before_downloading_for_invalid_parameters(
+    tmp_path, monkeypatch, worker_env, parameters, error
+):
+    """Invalid parameters fail the run before any download: model.train is never reached."""
+    from cvf_core.blob import keys
+
+    settings = worker_env.settings
+    run_id = "train-worker-invalid-parameters"
+    input_prefix = keys.training_key(run_id, "input/")
+    artifact_key = keys.training_key(run_id, "models/best.pt")
+    recorded, result, records, exit_code = _run_worker(tmp_path, monkeypatch, worker_env, {
+        "run_id": run_id,
+        "data_container": settings.blob.training_container,
+        "data_prefix": input_prefix,
+        "artifact_container": settings.blob.training_container,
+        "artifact_key": artifact_key,
+        "modelId": "yolo26n",
+        "task": "detect",
+        "parameters": parameters,
+    })
+
+    assert result["status"] == "failed"
+    assert exit_code == 1
+    assert error in result["error"]
+    assert "train_options" not in recorded
+    messages = [record["message"] for record in records]
+    assert any(record["level"] == "error" for record in records)
+    assert not any("Downloading" in item for item in messages)
+
+
+def test_worker_fails_before_downloading_for_an_unknown_family(
+    tmp_path, monkeypatch, worker_env
+):
+    """An unknown family fails the run before any download: model.train is never reached."""
+    from cvf_core.blob import keys
+
+    settings = worker_env.settings
+    run_id = "train-worker-unknown-family"
+    input_prefix = keys.training_key(run_id, "input/")
+    artifact_key = keys.training_key(run_id, "models/best.pt")
+    recorded, result, records, exit_code = _run_worker(tmp_path, monkeypatch, worker_env, {
+        "run_id": run_id,
+        "data_container": settings.blob.training_container,
+        "data_prefix": input_prefix,
+        "artifact_container": settings.blob.training_container,
+        "artifact_key": artifact_key,
+        "modelId": "yolo26n",
+        "task": "detect",
+        "family": "nope",
+    })
+
+    assert result["status"] == "failed"
+    assert exit_code == 1
+    assert "unknown training family 'nope'" in result["error"]
+    assert "train_options" not in recorded
+    messages = [record["message"] for record in records]
+    assert any(record["level"] == "error" for record in records)
+    assert not any("Downloading" in item for item in messages)
 
 
 def test_worker_preserves_aborted_message_for_missing_dataset(
