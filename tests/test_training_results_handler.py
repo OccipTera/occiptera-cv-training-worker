@@ -6,7 +6,10 @@ a training framework: the handler reads ``epochMetrics`` records and the ``resul
 """
 
 import json
+import sys
 from pathlib import Path
+
+import pytest
 
 from cvf_core.blob import keys
 from cvf_core.domain.training_contract import load_training_contract
@@ -49,6 +52,7 @@ class ResultsProcess(FakeTrainingProcess):
 
     epochs = 3
     documents: dict[str, object] = {}  # file name -> document (dict) or raw bytes
+    symlinks: dict[str, str] = {}  # file name -> target file name (a symlink the manifest may name)
     manifest: object = None  # None: list every document
 
     def __init__(self, args):
@@ -64,6 +68,11 @@ class ResultsProcess(FakeTrainingProcess):
         for name, document in self.documents.items():
             data = document if isinstance(document, bytes) else json.dumps(document).encode()
             (model_dir / name).write_bytes(data)
+        for name, target in self.symlinks.items():
+            try:
+                (model_dir / name).symlink_to(target)
+            except (OSError, NotImplementedError):
+                pytest.skip("the OS refuses to create symlinks")
         manifest = self.manifest if self.manifest is not None else {
             "documents": [{"type": Path(name).stem, "file": name} for name in self.documents]
         }
@@ -174,6 +183,41 @@ def test_a_broken_manifest_is_ignored(monkeypatch):
     result, _, stored = _run(monkeypatch, Process)
 
     assert result["results"] == [] and stored == {}
+
+
+def test_a_blob_client_failure_leaves_the_documents_out_and_the_run_still_completes(monkeypatch):
+    class Process(ResultsProcess):
+        documents = {"metrics-series.json": _series([_point(1), _point(2), _point(3)]), "confusion-matrix.json": MATRIX}
+
+    original = training_handler.legacy_blob_client
+
+    def failing_client():
+        # Only the client _publish_results builds fails: the run's inputs and its weights still go through.
+        if sys._getframe(1).f_code.co_name == "_publish_results":
+            raise RuntimeError("boom")
+        return original()
+
+    monkeypatch.setattr(training_handler, "legacy_blob_client", failing_client)
+    result, _, stored = _run(monkeypatch, Process)
+
+    assert result["results"] == []
+    assert stored == {}
+    assert result["modelPath"] == f"blob://{TRAINING_CONTAINER}/{ARTIFACT_KEY}"
+
+
+def test_a_symlinked_document_is_left_out_and_the_run_still_completes(monkeypatch):
+    class Process(ResultsProcess):
+        documents = {"metrics-series.json": _series([_point(1), _point(2), _point(3)]), "matrix-source.json": MATRIX}
+        symlinks = {"confusion-matrix.json": "matrix-source.json"}
+        manifest = {"documents": [
+            {"type": "metrics-series", "file": "metrics-series.json"},
+            {"type": "confusion-matrix", "file": "confusion-matrix.json"},
+        ]}
+
+    result, _, stored = _run(monkeypatch, Process)
+
+    assert result["results"] == ["metrics-series"]
+    assert set(stored) == {_key("metrics-series")}
 
 
 def test_a_heartbeat_for_300_epochs_carries_80_points_under_15_kilobytes(monkeypatch):

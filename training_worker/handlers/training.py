@@ -229,32 +229,37 @@ def _publish_results(request: dict, run_id: str, out_dir: Path) -> list[str]:
     from cvf_core.domain.training_contract import load_training_contract
     from cvf_core.settings import load_worker_settings
 
-    try:
-        listed = json.loads((out_dir / RESULTS_MANIFEST).read_text(encoding="utf-8")).get("documents", [])
-    except (OSError, ValueError, AttributeError):
-        return []
-    container = str(request.get("artifact_container") or request.get("data_container") or "")
-    if not container or not isinstance(listed, list):
-        return []
-    contract = load_training_contract()
-    staging = StagingArea(legacy_blob_client(), load_worker_settings())
     uploaded: list[str] = []
-    for entry in listed:
-        doc_type = entry.get("type") if isinstance(entry, dict) else None
-        name = entry.get("file") if isinstance(entry, dict) else None
+    try:
         try:
-            if not isinstance(doc_type, str) or not isinstance(name, str) or Path(name).name != name or doc_type in uploaded:
-                raise ValueError("the manifest entry is not usable")
-            path = out_dir / name
-            if path.stat().st_size > MAX_DOCUMENT_BYTES:
-                raise ValueError("the document is too large")
-            if parse_result_document(contract, doc_type, path.read_bytes()) is None:
-                raise ValueError("the document does not fit its type")
-            staging.publish_file(container, keys.training_results_key(run_id, doc_type), path)
-        except Exception as exc:  # noqa: BLE001 - a result document never fails a run whose weights are published
-            print(f"[training {run_id}] result document {str(doc_type)[:40]!r} left out: {type(exc).__name__}", flush=True)
-            continue
-        uploaded.append(doc_type)
+            listed = json.loads((out_dir / RESULTS_MANIFEST).read_text(encoding="utf-8")).get("documents", [])
+        except (OSError, ValueError, AttributeError):
+            return []
+        container = str(request.get("artifact_container") or request.get("data_container") or "")
+        if not container or not isinstance(listed, list):
+            return []
+        contract = load_training_contract()
+        staging = StagingArea(legacy_blob_client(), load_worker_settings())
+        for entry in listed:
+            doc_type = entry.get("type") if isinstance(entry, dict) else None
+            name = entry.get("file") if isinstance(entry, dict) else None
+            try:
+                if not isinstance(doc_type, str) or not isinstance(name, str) or Path(name).name != name or doc_type in uploaded:
+                    raise ValueError("the manifest entry is not usable")
+                path = out_dir / name
+                if path.is_symlink():
+                    raise ValueError("the document is a symlink")
+                if path.stat().st_size > MAX_DOCUMENT_BYTES:
+                    raise ValueError("the document is too large")
+                if parse_result_document(contract, doc_type, path.read_bytes()) is None:
+                    raise ValueError("the document does not fit its type")
+                staging.publish_file(container, keys.training_results_key(run_id, doc_type), path)
+            except Exception as exc:  # noqa: BLE001 - a result document never fails a run whose weights are published
+                print(f"[training {run_id}] result document {str(doc_type)[:40]!r} left out: {type(exc).__name__}", flush=True)
+                continue
+            uploaded.append(doc_type)
+    except Exception as exc:  # noqa: BLE001 - a result document never fails a run whose weights are published
+        print(f"[training {run_id}] result documents left out: {type(exc).__name__}", flush=True)
     return uploaded
 
 
