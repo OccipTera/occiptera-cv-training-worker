@@ -102,6 +102,19 @@ def test_map_completion_and_checkpoint_lines():
     ) == ("info", "worker.output", {})
 
 
+def test_map_device_and_settings_lines_reach_the_terminal():
+    for message in (
+        "Device: cuda",
+        "GPU: NVIDIA GeForce RTX 5080",
+        "Training settings: epochs=10, image size=640, batch=16, learning rate=auto, "
+        "augmentation=standard, early stopping=off, workers=4, pretrained=True, "
+        "mixed precision=True, optimizer=auto.",
+    ):
+        assert tsv._map_training_line(
+            {"curated": True, "level": "info", "message": message}
+        ) == ("info", "worker.output", {})
+
+
 def test_map_error_line():
     mapped = tsv._map_training_line(
         {"curated": True, "level": "error", "message": "Training failed: CUDA OOM"}
