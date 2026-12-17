@@ -13,6 +13,7 @@ Log lines are JSONL records of the shape
 file and forwards each line to the client's terminal/progress bar.
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -235,9 +236,12 @@ def _add_sample_predictions(out_dir: Path, adapter, trainer, class_names: list[s
             manifest.append({"type": document["type"], "file": name})
         _write_manifest(out_dir, manifest)
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - the pictures are optional
-        print(f"Sample predictions left out: {exc}", flush=True)
-        _log(log_file, run_id, f"No sample predictions are available for this run ({type(exc).__name__}).",
-             level="warn", curated=True)
+        # Neither report may raise: a cp1252 console cannot print the message, a full disk cannot log it.
+        with contextlib.suppress(Exception):
+            print(f"Sample predictions left out: {exc}", flush=True)
+        with contextlib.suppress(Exception):
+            _log(log_file, run_id, f"No sample predictions are available for this run ({type(exc).__name__}).",
+                 level="warn", curated=True)
 
 
 def _dataset_summary(data_dir: Path) -> tuple[dict[str, int], int]:
@@ -311,6 +315,7 @@ def main() -> None:
     scratch_dir: Path | None = None
     data_dir: Path | None = None
     model_dir: Path | None = None
+    completed = False
     try:
         family = request.get("family")
         adapter = adapter_for(family)
@@ -654,6 +659,7 @@ def main() -> None:
         _log(log_file, run_id, completion,
              percent=100.0, curated=True)
         finish("completed", model_path=model_reference, metrics=metrics, best_weights_file=best_weights_file)
+        completed = True
         # The pictures come last: the weights are handed over and the result is written, so a crash or a stall here
         # loses only them (the parent stops a process that stays too long after its result).
         if results_written and "trainer" in finished:
@@ -663,6 +669,12 @@ def main() -> None:
         _log(log_file, run_id, f"Worker finished successfully for run {run_id}.",
              curated=True)
     except Exception as exc:  # noqa: BLE001 - any failure is a FAILED result
+        if completed:
+            # The result is already written: nothing may replace it with "failed" or change the exit code.
+            with contextlib.suppress(Exception):
+                _log(log_file, run_id, f"Training problem after the result was written: {type(exc).__name__}",
+                     level="warn", curated=True)
+            return
         message = (
             f"Training aborted: {exc}"
             if isinstance(exc, FileNotFoundError)

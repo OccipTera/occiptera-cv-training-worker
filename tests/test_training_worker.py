@@ -644,3 +644,62 @@ def test_a_failing_prediction_step_leaves_the_run_complete(tmp_path, monkeypatch
     (line,) = [r["message"] for r in records if "No sample predictions" in r["message"]]
     assert type(error).__name__ in line and "secret" not in line
     assert str(error) in capsys.readouterr().out
+
+
+def test_a_console_that_cannot_print_the_left_out_message_leaves_the_run_complete(
+    tmp_path, monkeypatch, worker_env
+):
+    """A cp1252 stdout raises UnicodeEncodeError on the left-out message; the run still completes and the log record is written."""
+    import builtins
+
+    from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("自転車")
+
+    monkeypatch.setattr(UltralyticsDetectAdapter, "sample_predictions", fail)
+
+    real_print = builtins.print
+
+    def cp1252_print(*args, **kwargs):
+        # A cp1252 console cannot encode text outside cp1252; printing it raises, other prints still work.
+        for arg in args:
+            str(arg).encode("cp1252")
+        real_print(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, "print", cp1252_print)
+
+    out_dir = tmp_path / "handed-over"
+    request = _worker_request(worker_env, "train-samples-print-fail", local_model_dir=str(out_dir))
+    _, result, records, exit_code = _run_worker(tmp_path, monkeypatch, worker_env, request)
+
+    assert result["status"] == "completed" and exit_code is None
+    (line,) = [r["message"] for r in records if "No sample predictions" in r["message"]]
+    assert "RuntimeError" in line
+
+
+def test_a_full_disk_after_the_result_is_written_leaves_the_run_complete(tmp_path, monkeypatch, worker_env):
+    """A full disk makes every later log call raise OSError; the completed result is never replaced."""
+    import training_worker.train_yolo as train_yolo
+    from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("prediction step failed")
+
+    monkeypatch.setattr(UltralyticsDetectAdapter, "sample_predictions", fail)
+
+    real_log = train_yolo._log
+    result_file = tmp_path / "result.json"
+
+    def full_disk_log(*args, **kwargs):
+        real_log(*args, **kwargs)
+        if result_file.exists() and json.loads(result_file.read_text()).get("status") == "completed":
+            raise OSError("No space left on device")
+
+    monkeypatch.setattr(train_yolo, "_log", full_disk_log)
+
+    out_dir = tmp_path / "handed-over"
+    request = _worker_request(worker_env, "train-full-disk", local_model_dir=str(out_dir))
+    _, result, records, exit_code = _run_worker(tmp_path, monkeypatch, worker_env, request)
+
+    assert result["status"] == "completed" and exit_code is None
