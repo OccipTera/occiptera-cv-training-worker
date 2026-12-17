@@ -19,6 +19,8 @@ CONFIDENCE = 0.25
 # Beside the result documents: ``predictions/<n>.jpg``.
 FOLDER = "predictions"
 MAX_SIDE = 1280
+# No further frame is started after this long; the frames already drawn are published.
+TIME_BUDGET_SECONDS = 60
 # Tried in order until the file is small enough.
 QUALITIES = (80, 70, 60, 50, 40, 30)
 MAX_LABEL = 40
@@ -30,18 +32,27 @@ _COLOURS = (
 )
 
 
-def sample_frames(validation: str | Path | list, limit: int = MAX_PREDICTIONS) -> list[Path]:
-    """Up to ``limit`` images spread evenly over the sorted images of the validation folder or folders."""
-    folders = validation if isinstance(validation, list) else [validation]
-    images = sorted(
-        path
-        for folder in folders
-        for path in Path(folder).rglob("*")
-        if path.suffix.lower() in IMAGE_SUFFIXES and path.is_file()
-    )
+def sample_frames(validation: str | Path | list, training: str | Path | list, limit: int = MAX_PREDICTIONS) -> list[Path]:
+    """Up to ``limit`` images spread evenly over the sorted validation images the model did not train on.
+
+    Both arguments are a folder or a list of folders. A validation image is dropped when a training image has the same
+    name relative to its folder (the split of a single labelled frame, or a version whose two sets overlap).
+    """
+    trained_on = {name for name, _ in _images(training)}
+    images = sorted(path for name, path in _images(validation) if name not in trained_on)
     if len(images) <= limit:
         return images
     return [images[round(i * (len(images) - 1) / (limit - 1))] for i in range(limit)]
+
+
+def _images(folders: str | Path | list) -> list[tuple[str, Path]]:
+    """Every image under the folder or folders, with its name relative to its folder."""
+    return [
+        (path.relative_to(folder).as_posix(), path)
+        for folder in map(Path, folders if isinstance(folders, list) else [folders])
+        for path in folder.rglob("*")
+        if path.suffix.lower() in IMAGE_SUFFIXES and path.is_file()
+    ]
 
 
 def annotated_jpeg(image, boxes: list[tuple[int, list[tuple[float, float]]]], class_names: list[str]) -> bytes | None:

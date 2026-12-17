@@ -381,3 +381,51 @@ def test_an_image_the_system_reports_as_a_link_is_refused(monkeypatch):
 
     assert result["results"] == ["metrics-series"]
     assert stored == {} and not document
+
+
+# -- a training process that does not end well after its result ---------------
+
+
+@pytest.mark.parametrize("returncode", [-9, -11, 1], ids=["killed", "segfault", "error-exit"])
+def test_a_child_that_dies_after_writing_its_result_still_completes_the_run(monkeypatch, returncode):
+    class Process(ResultsProcess):
+        documents = {"metrics-series.json": _series([_point(1), _point(2), _point(3)])}
+
+        def __init__(self, args):
+            super().__init__(args)
+            self.returncode = returncode
+            # what it had drawn when it died: an image, no document and no entry in the manifest
+            folder = Path(json.loads(Path(args[-3]).read_text(encoding="utf-8"))["local_model_dir"]) / "predictions"
+            folder.mkdir()
+            (folder / "1.jpg").write_bytes(JPEG)
+
+    result, _, stored = _run(monkeypatch, Process)
+
+    assert result["results"] == ["metrics-series"]
+    assert set(stored) == {_key("metrics-series")}
+    assert result["modelPath"] == f"blob://{TRAINING_CONTAINER}/{ARTIFACT_KEY}"
+
+
+def test_a_child_that_stalls_after_its_result_is_stopped_and_the_run_completes(monkeypatch):
+    stopped = []
+
+    class Process(ResultsProcess):
+        documents = {"metrics-series.json": _series([_point(1), _point(2), _point(3)])}
+
+        def __init__(self, args):
+            super().__init__(args)
+            self.returncode = None  # still running
+
+    def stop(process):
+        stopped.append(process)
+        process.returncode = -9
+
+    monkeypatch.setattr(training_handler, "_kill", stop)
+    monkeypatch.setattr(training_handler, "AFTER_RESULT_SECONDS", 0.05)
+    # The kit's cancel pass keeps a running child until the handler terminates it.
+    result, _, stored = _run(monkeypatch, Process)
+
+    assert len(stopped) == 1
+    assert result["results"] == ["metrics-series"]
+    assert set(stored) == {_key("metrics-series")}
+    assert result["modelPath"] == f"blob://{TRAINING_CONTAINER}/{ARTIFACT_KEY}"

@@ -30,12 +30,14 @@ from cvf_core.domain.training_results import (
 from cvf_core.worker.children import child_command
 from cvf_core.worker.events import legacy_sink
 from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
+from training_worker import predictions
 from training_worker import training_service as legacy
 
 KILL_GRACE_SECONDS = 15
 POLL_SECONDS = 1.0
 RESULTS_MANIFEST = "results.json"
-PREDICTIONS_FOLDER = "predictions"
+# How long the training process may stay once it has written a completed result (it still draws the sample predictions).
+AFTER_RESULT_SECONDS = 180
 JPEG_SIGNATURE = b"\xff\xd8\xff"
 
 
@@ -81,12 +83,19 @@ def _run_training(ctx: RunContext) -> dict:
         tail_state = {"offset": 0, "seq": 0}
         metrics: list[dict] = []
         percent = 0.0
+        stop_at = None
         try:
             while process.poll() is None:
                 if ctx.cancelled:
                     legacy._terminate_worker(process)
                     raise Cancelled()
                 percent = _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent)
+                if stop_at is None and _read_result(result_file).get("status") == "completed":
+                    stop_at = time.monotonic() + AFTER_RESULT_SECONDS
+                if stop_at is not None and time.monotonic() >= stop_at:
+                    print(f"[training {run_id}] the training process stayed after its result and was stopped", flush=True)
+                    _kill(process)
+                    break
                 time.sleep(POLL_SECONDS)
             _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent)
         finally:
@@ -279,10 +288,10 @@ def _publish_predictions(staging, container: str, run_id: str, out_dir: Path, do
     """
     from cvf_core.blob import keys
 
-    folder = out_dir.resolve() / PREDICTIONS_FOLDER
+    folder = out_dir.resolve() / predictions.FOLDER
     images: list[tuple[str, Path]] = []
     for item in document["items"]:
-        path = out_dir / PREDICTIONS_FOLDER / item["file"]
+        path = out_dir / predictions.FOLDER / item["file"]
         if path.is_symlink() or path.resolve() != folder / item["file"] or not path.is_file():
             raise ValueError("a prediction image is missing or is a link")
         if path.stat().st_size > MAX_PREDICTION_BYTES:

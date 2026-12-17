@@ -7,6 +7,7 @@ import io
 import json
 import random
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -32,13 +33,28 @@ def _noise(size):
 def test_frames_are_spread_evenly_over_the_sorted_images(tmp_path):
     folder = _frames(tmp_path / "val", 21)
     (folder / "notes.txt").write_text("not an image")
-    assert [p.name for p in predictions.sample_frames(str(folder))] == [f"frame_{i:03d}.jpg" for i in (0, 4, 8, 12, 16, 20)]
+    assert [p.name for p in predictions.sample_frames(str(folder), [])] == [f"frame_{i:03d}.jpg" for i in (0, 4, 8, 12, 16, 20)]
 
 
 def test_fewer_than_six_frames_are_all_taken(tmp_path):
     folder = _frames(tmp_path / "val", 3)
-    assert [p.name for p in predictions.sample_frames([str(folder)])] == ["frame_000.jpg", "frame_001.jpg", "frame_002.jpg"]
-    assert predictions.sample_frames(str(tmp_path / "missing")) == []
+    assert [p.name for p in predictions.sample_frames([str(folder)], [])] == ["frame_000.jpg", "frame_001.jpg", "frame_002.jpg"]
+    assert predictions.sample_frames(str(tmp_path / "missing"), []) == []
+
+
+def test_frames_the_model_trained_on_are_never_taken(tmp_path):
+    validation = _frames(tmp_path / "val", 4)
+    training = _frames(tmp_path / "train", 2)
+    assert [p.name for p in predictions.sample_frames(str(validation), str(training))] == ["frame_002.jpg", "frame_003.jpg"]
+    assert predictions.sample_frames(str(validation), str(validation)) == []
+    # the same file name in another subfolder is another image
+    _frames(tmp_path / "other" / "clip", 4)
+    assert len(predictions.sample_frames(str(validation), str(tmp_path / "other"))) == 4
+
+
+def test_the_bundled_font_is_found_and_keeps_an_accented_name():
+    assert Path(predictions._font_file()).name == "DejaVuSans.ttf"
+    assert predictions._label(0, ["Fußgänger"]) == "Fußgänger"
 
 
 @pytest.mark.parametrize(("size", "expected"), [((3840, 2160), (1280, 720)), ((600, 1600), (480, 1280)), ((640, 480), (640, 480))])
@@ -117,13 +133,13 @@ def _trainer(tmp_path, frames):
     best = tmp_path / "best.pt"
     best.write_bytes(b"weights")
     return SimpleNamespace(
-        best=best, data={"val": str(_frames(tmp_path / "val", frames))}, device="cpu",
+        weights=best, data={"val": str(_frames(tmp_path / "val", frames)), "train": str(tmp_path / "train")}, device="cpu",
         args=SimpleNamespace(imgsz=320, task="detect"),
     )
 
 
 def _documents(tmp_path, trainer):
-    documents = UltralyticsDetectAdapter().result_documents(trainer, ["car", "bus"], tmp_path / "out")
+    documents = UltralyticsDetectAdapter().sample_predictions(trainer, ["car", "bus"], trainer.weights, tmp_path / "out")
     contract = load_training_contract()
     for document in documents:
         assert parse_result_document(contract, document["type"], json.dumps(document).encode()) == document
@@ -140,7 +156,7 @@ def test_up_to_six_frames_are_predicted_with_the_best_weights(tmp_path, model, f
 
     (document,) = _documents(tmp_path, trainer)
 
-    assert model.loaded == [(str(trainer.best), "detect")]
+    assert model.loaded == [(str(trainer.weights), "detect")]
     assert len(model.calls) == expected
     assert model.calls[0]["conf"] == 0.25 and model.calls[0]["imgsz"] == 320 and model.calls[0]["save"] is False
     assert [item["index"] for item in document["items"]] == list(range(1, expected + 1))
@@ -169,17 +185,32 @@ def test_a_frame_that_does_not_fit_the_size_limit_is_left_out(tmp_path, model, m
     assert _documents(tmp_path, _trainer(tmp_path, 3)) == []
 
 
-def test_without_best_weights_or_an_output_folder_nothing_is_predicted(tmp_path, model):
+def test_without_best_weights_nothing_is_predicted(tmp_path, model):
     trainer = _trainer(tmp_path, 3)
-    assert UltralyticsDetectAdapter().result_documents(trainer, ["car", "bus"]) == []
-    trainer.best.unlink()
+    trainer.weights.unlink()
     assert _documents(tmp_path, trainer) == []
     assert model.loaded == []
 
 
-def test_a_model_that_cannot_be_loaded_gives_no_sample_predictions(tmp_path, monkeypatch):
+def test_a_split_that_validates_on_the_training_frames_gives_no_document(tmp_path, model):
+    trainer = _trainer(tmp_path, 3)
+    trainer.data["train"] = trainer.data["val"]
+    assert _documents(tmp_path, trainer) == []
+    assert model.loaded == [] and not (tmp_path / "out").exists()
+
+
+def test_no_frame_is_started_once_the_time_is_spent(tmp_path, model, monkeypatch):
+    clock = iter([0.0, 1.0, 2.0, predictions.TIME_BUDGET_SECONDS + 1])
+    monkeypatch.setattr("training_worker.adapters.ultralytics.time.monotonic", lambda: next(clock))
+    (document,) = _documents(tmp_path, _trainer(tmp_path, 5))
+    assert [item["index"] for item in document["items"]] == [1, 2]
+    assert len(model.calls) == 2
+
+
+def test_a_model_that_cannot_be_loaded_raises_for_the_runner_to_catch(tmp_path, monkeypatch):
     def broken(*args, **kwargs):
         raise RuntimeError("bad weights")
 
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=broken))
-    assert _documents(tmp_path, _trainer(tmp_path, 3)) == []
+    with pytest.raises(RuntimeError):
+        _documents(tmp_path, _trainer(tmp_path, 3))

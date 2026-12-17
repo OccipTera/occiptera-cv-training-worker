@@ -135,6 +135,9 @@ class ClassifyAdapter:
     def result_documents(self, trainer, class_names: list[str]) -> list[dict]:
         return []
 
+    def sample_predictions(self, trainer, class_names, weights, out_dir) -> list[dict]:
+        return []
+
 
 @pytest.fixture
 def two_families(monkeypatch):

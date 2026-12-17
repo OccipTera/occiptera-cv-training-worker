@@ -8,6 +8,7 @@ is passed through. Only the keys present in ``parameters`` are mapped, so a requ
 parameter out keeps Ultralytics' own behaviour.
 """
 
+import time
 from pathlib import Path
 
 from cvf_core.domain.training_results import confusion_matrix_document, sample_predictions_document
@@ -71,37 +72,26 @@ class UltralyticsDetectAdapter:
                 values[metric_id] = value
         return values
 
-    def result_documents(self, trainer, class_names: list[str], out_dir: Path | None = None) -> list[dict]:
-        """The confusion matrix of the final validation of ``best.pt`` and, given ``out_dir``, the sample predictions.
+    def sample_predictions(self, trainer, class_names: list[str], weights: Path, out_dir: Path) -> list[dict]:
+        """Draw what ``weights`` find on a spread of validation frames into ``out_dir``; return the document, if any.
 
-        Either is left out when there is none. The sample predictions' images are written to ``out_dir``.
+        Frames the model trained on are never used. A frame that fails, or does not fit the size limit, is left out, and
+        no frame is started once the time budget is spent. Raises only for what stops the whole step.
         """
-        documents = self._confusion_matrix(trainer, class_names)
-        if out_dir is None:
-            return documents
-        try:
-            indexes = self._write_predictions(trainer, class_names, out_dir / predictions.FOLDER)
-            if indexes:
-                documents.append(sample_predictions_document(indexes))
-        except Exception as exc:  # noqa: BLE001 - a picture never fails a training run
-            print(f"Sample predictions left out: {type(exc).__name__}: {exc}", flush=True)
-        return documents
-
-    def _write_predictions(self, trainer, class_names: list[str], folder: Path) -> list[int]:
-        """Draw what ``best.pt`` finds on a spread of validation frames; return the image numbers written.
-
-        A frame that fails, or does not fit the size limit, is left out.
-        """
-        best = Path(trainer.best)
-        frames = predictions.sample_frames(trainer.data["val"]) if best.is_file() else []
+        frames = predictions.sample_frames(trainer.data["val"], trainer.data["train"]) if weights.is_file() else []
         if not frames:
             return []
+        deadline = time.monotonic() + predictions.TIME_BUDGET_SECONDS
         from PIL import Image
         from ultralytics import YOLO
 
-        model = YOLO(str(best), task=trainer.args.task)
+        model = YOLO(str(weights), task=trainer.args.task)
+        folder = out_dir / predictions.FOLDER
         indexes: list[int] = []
         for frame in frames:
+            if time.monotonic() >= deadline:
+                print("The time for sample predictions is spent; the rest are left out.", flush=True)
+                break
             try:
                 with Image.open(frame) as opened:
                     image = opened.convert("RGB")
@@ -118,10 +108,12 @@ class UltralyticsDetectAdapter:
                 indexes.append(len(indexes) + 1)
             except Exception as exc:  # noqa: BLE001 - the other frames are still worth showing
                 print(f"A sample prediction was left out: {type(exc).__name__}: {exc}", flush=True)
-        return indexes
+        return [sample_predictions_document(indexes)] if indexes else []
 
-    def _confusion_matrix(self, trainer, class_names: list[str]) -> list[dict]:
-        """Ultralytics fills ``matrix[predicted][true]`` with the last row and column for background (a
+    def result_documents(self, trainer, class_names: list[str]) -> list[dict]:
+        """The confusion matrix of the final validation of ``best.pt``, or nothing when there is none.
+
+        Ultralytics fills ``matrix[predicted][true]`` with the last row and column for background (a
         missed object, a false alarm); the contract wants true classes in rows, so it is transposed.
         """
         validator = getattr(trainer, "validator", None)

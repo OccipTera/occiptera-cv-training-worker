@@ -597,35 +597,41 @@ def test_a_run_without_a_confusion_matrix_writes_only_the_series(tmp_path, monke
     assert any("No confusion matrix" in r["message"] for r in records)
 
 
-def test_the_adapter_is_given_the_output_folder_for_the_sample_predictions(tmp_path, monkeypatch, worker_env):
+def test_the_sample_predictions_are_drawn_after_the_weights_and_the_result_are_written(tmp_path, monkeypatch, worker_env):
     from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
 
-    folders = []
-
-    def write(self, trainer, class_names, folder):
-        folders.append(folder)
-        return [1, 2]
-
-    monkeypatch.setattr(UltralyticsDetectAdapter, "_write_predictions", write)
     out_dir = tmp_path / "handed-over"
+    seen = {}
+
+    def draw(self, trainer, class_names, weights, folder):
+        seen["result"] = json.loads((tmp_path / "result.json").read_text())["status"]
+        seen["manifest"] = json.loads((folder / "results.json").read_text())["documents"]
+        seen["weights"] = (weights, weights.is_file())
+        return [{"type": "sample-predictions", "version": 1, "items": [{"index": 1, "file": "1.jpg"}]}]
+
+    monkeypatch.setattr(UltralyticsDetectAdapter, "sample_predictions", draw)
     request = _worker_request(worker_env, "train-samples", local_model_dir=str(out_dir))
     _, result, records, _ = _run_worker(tmp_path, monkeypatch, worker_env, request)
 
     assert result["status"] == "completed"
-    assert folders == [out_dir / "predictions"]
+    assert seen == {
+        "result": "completed",
+        "manifest": [{"type": "metrics-series", "file": "metrics-series.json"}],
+        "weights": (out_dir / "best.pt", True),
+    }
     listed = json.loads((out_dir / "results.json").read_text())["documents"]
     assert [d["type"] for d in listed] == ["metrics-series", "sample-predictions"]
     assert not any("No sample predictions" in r["message"] for r in records)
 
 
-@pytest.mark.parametrize("failing", ["_write_predictions", "result_documents"])
-def test_a_failing_prediction_step_leaves_the_run_complete(tmp_path, monkeypatch, worker_env, failing):
+@pytest.mark.parametrize("error", [RuntimeError("secret /scratch/path"), SystemExit(3)], ids=["error", "exit"])
+def test_a_failing_prediction_step_leaves_the_run_complete(tmp_path, monkeypatch, worker_env, capsys, error):
     from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
 
     def fail(*args, **kwargs):
-        raise RuntimeError("CUDA out of memory")
+        raise error
 
-    monkeypatch.setattr(UltralyticsDetectAdapter, failing, fail)
+    monkeypatch.setattr(UltralyticsDetectAdapter, "sample_predictions", fail)
     out_dir = tmp_path / "handed-over"
     request = _worker_request(worker_env, "train-samples-fail", local_model_dir=str(out_dir))
     _, result, records, exit_code = _run_worker(tmp_path, monkeypatch, worker_env, request)
@@ -634,4 +640,7 @@ def test_a_failing_prediction_step_leaves_the_run_complete(tmp_path, monkeypatch
     assert (out_dir / "best.pt").is_file()
     listed = json.loads((out_dir / "results.json").read_text())["documents"]
     assert [d["type"] for d in listed] == ["metrics-series"]
-    assert any("No sample predictions" in r["message"] for r in records)
+    # the user sees the kind of failure; the detail goes to the console only
+    (line,) = [r["message"] for r in records if "No sample predictions" in r["message"]]
+    assert type(error).__name__ in line and "secret" not in line
+    assert str(error) in capsys.readouterr().out

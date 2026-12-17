@@ -22,10 +22,13 @@ class TrainingAdapter(Protocol):
         """Contract metric ids to numbers for one finished epoch."""
         ...
 
-    def result_documents(self, trainer, class_names: list[str], out_dir: Path | None = None) -> list[dict]:
-        """The typed result documents the trainer produced.
+    def result_documents(self, trainer, class_names: list[str]) -> list[dict]:
+        """The typed result documents the trainer produced."""
+        ...
 
-        The files a document lists go under ``out_dir``; without it, documents that need files are left out. A
-        document that cannot be made is left out rather than raised.
+    def sample_predictions(self, trainer, class_names: list[str], weights: Path, out_dir: Path) -> list[dict]:
+        """Predict a few frames with ``weights`` after training: the images go under ``out_dir``, the document is returned.
+
+        Called once the run's result is already written, so whatever happens here the run is complete.
         """
         ...

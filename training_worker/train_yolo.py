@@ -22,9 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cvf_core.domain.training_results import (
-    CONFUSION_MATRIX,
     MAX_EPOCH_POINTS,
-    SAMPLE_PREDICTIONS,
     downsample,
     epoch_point,
     metrics_series_document,
@@ -212,8 +210,34 @@ def _write_results(out_dir: Path, adapter, points: list[dict], documents: list[d
         name = f"{document['type']}.json"
         (out_dir / name).write_text(json.dumps(document), encoding="utf-8")
         manifest.append({"type": document["type"], "file": name})
-    (out_dir / "results.json").write_text(json.dumps({"documents": manifest}), encoding="utf-8")
+    _write_manifest(out_dir, manifest)
     return [entry["type"] for entry in manifest]
+
+
+def _write_manifest(out_dir: Path, manifest: list[dict]) -> None:
+    """Replace ``results.json`` in one step: this process may be stopped at any moment once the result is written."""
+    temporary = out_dir / "results.json.tmp"
+    temporary.write_text(json.dumps({"documents": manifest}), encoding="utf-8")
+    temporary.replace(out_dir / "results.json")
+
+
+def _add_sample_predictions(out_dir: Path, adapter, trainer, class_names: list[str], log_file: Path, run_id: str) -> None:
+    """Add the sample predictions to the results already written. Never raises: the run is complete without them."""
+    try:
+        documents = adapter.sample_predictions(trainer, class_names, out_dir / "best.pt", out_dir)
+        if not documents:
+            _log(log_file, run_id, "No sample predictions are available for this run.", curated=True)
+            return
+        manifest = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))["documents"]
+        for document in documents:
+            name = f"{document['type']}.json"
+            (out_dir / name).write_text(json.dumps(document), encoding="utf-8")
+            manifest.append({"type": document["type"], "file": name})
+        _write_manifest(out_dir, manifest)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - the pictures are optional
+        print(f"Sample predictions left out: {exc}", flush=True)
+        _log(log_file, run_id, f"No sample predictions are available for this run ({type(exc).__name__}).",
+             level="warn", curated=True)
 
 
 def _dataset_summary(data_dir: Path) -> tuple[dict[str, int], int]:
@@ -409,6 +433,7 @@ def main() -> None:
         class_names = _class_names(data_yaml)
         epoch_points: list[dict] = []
         result_documents: list[dict] = []
+        finished: dict = {}
 
         def on_fit_epoch_end(trainer) -> None:
             completed = max(epoch_state["done"] + 1, int(getattr(trainer, "epoch", -1)) + 1)
@@ -459,19 +484,10 @@ def main() -> None:
 
         def on_train_end(trainer) -> None:
             # The final validation of best.pt has run: its confusion matrix is on the trainer's validator.
-            # Without a parent to publish them (no ``local_model_dir``) there is nowhere to put images.
-            out_dir = request.get("local_model_dir")
-            try:
-                result_documents.extend(
-                    adapter.result_documents(trainer, class_names, Path(str(out_dir)) if out_dir else None)
-                )
-            except Exception as exc:  # noqa: BLE001 - the weights are what matters; the results are optional
-                _log(log_file, run_id, f"The result documents could not be made: {exc}", level="warn", curated=True)
-            made = {document["type"] for document in result_documents}
-            if CONFUSION_MATRIX not in made:
+            finished["trainer"] = trainer
+            result_documents.extend(adapter.result_documents(trainer, class_names))
+            if not result_documents:
                 _log(log_file, run_id, "No confusion matrix is available for this run.", curated=True)
-            if out_dir and SAMPLE_PREDICTIONS not in made:
-                _log(log_file, run_id, "No sample predictions are available for this run.", curated=True)
 
         def on_train_epoch_start(trainer) -> None:
             epoch = int(getattr(trainer, "epoch", epoch_state["done"]))
@@ -599,6 +615,7 @@ def main() -> None:
         shutil.copy2(best_pt, stable)
         model_reference = f"blob://{container}/{artifact_key}"
         weights_out = request.get("local_model_dir")
+        results_written = False
         if weights_out:
             # The parent publishes: leave the weights where it can read them (this process's scratch is removed).
             Path(str(weights_out)).mkdir(parents=True, exist_ok=True)
@@ -608,6 +625,7 @@ def main() -> None:
             if epoch_points:
                 try:
                     _write_results(Path(str(weights_out)), adapter, epoch_points, result_documents)
+                    results_written = True
                 except Exception as exc:  # noqa: BLE001 - the weights are what matters; the results are optional
                     _log(log_file, run_id, f"The result documents could not be written: {exc}", level="warn", curated=True)
             _log(log_file, run_id, "Best checkpoint saved; uploading it next.", curated=True)
@@ -636,6 +654,12 @@ def main() -> None:
         _log(log_file, run_id, completion,
              percent=100.0, curated=True)
         finish("completed", model_path=model_reference, metrics=metrics, best_weights_file=best_weights_file)
+        # The pictures come last: the weights are handed over and the result is written, so a crash or a stall here
+        # loses only them (the parent stops a process that stays too long after its result).
+        if results_written and "trainer" in finished:
+            if not data_dir.resolve().is_relative_to(scratch_dir.resolve()):
+                shutil.rmtree(scratch_dir, ignore_errors=True)  # now, in case this process is stopped
+            _add_sample_predictions(Path(str(weights_out)), adapter, finished["trainer"], class_names, log_file, run_id)
         _log(log_file, run_id, f"Worker finished successfully for run {run_id}.",
              curated=True)
     except Exception as exc:  # noqa: BLE001 - any failure is a FAILED result
