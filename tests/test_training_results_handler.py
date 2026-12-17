@@ -23,10 +23,12 @@ from test_offload_conformance import (
 from cvf_core.blob import keys
 from cvf_core.domain.training_contract import load_training_contract
 from cvf_core.domain.training_results import (
+    MAX_PREDICTION_BYTES,
     confusion_matrix_document,
     epoch_point,
     metrics_series_document,
     parse_result_document,
+    sample_predictions_document,
 )
 from cvf_core.queue.messages import JobKind
 from cvf_core.testing.offload import assert_offloadable
@@ -244,3 +246,186 @@ def test_old_epoch_records_without_metrics_add_no_points(monkeypatch):
     result, details, _ = _run(monkeypatch, Process, epochs=0)
 
     assert result["metrics"] == [] and details["metrics"] == []
+
+
+# -- the sample predictions ---------------------------------------------------
+
+JPEG = b"\xff\xd8\xff\xe0" + b"jpeg" * 10
+
+
+def _samples(images: dict[int, bytes], *, indexes=None, link: str | None = None):
+    """A child that leaves the series, the images and the sample-predictions document.
+
+    ``indexes`` is what the document lists (the images written by default); ``link`` makes ``"image"`` (1.jpg) or
+    ``"folder"`` (predictions/) a symlink to a place outside the listed one.
+    """
+    listed = indexes or list(images)
+
+    class Process(ResultsProcess):
+        documents = {
+            "metrics-series.json": _series([_point(1), _point(2), _point(3)]),
+            "sample-predictions.json": sample_predictions_document(listed),
+        }
+
+        def __init__(self, args):
+            super().__init__(args)
+            model_dir = Path(json.loads(Path(args[-3]).read_text(encoding="utf-8"))["local_model_dir"])
+            folder = model_dir / "predictions"
+            real = model_dir / "elsewhere" if link == "folder" else folder
+            real.mkdir(exist_ok=True)
+            for index, data in images.items():
+                (real / f"{index}.jpg").write_bytes(data)
+            try:
+                if link == "folder":
+                    folder.symlink_to(real, target_is_directory=True)
+                elif link == "image":
+                    (folder / "1.jpg").rename(model_dir / "outside.jpg")
+                    (folder / "1.jpg").symlink_to(model_dir / "outside.jpg")
+            except (OSError, NotImplementedError):
+                pytest.skip("the OS refuses to create symlinks")
+
+    return Process
+
+
+def _run_samples(monkeypatch, process):
+    """As ``_run``, returning the result, the image blobs, whether the document is stored and the upload order."""
+    seen = {}
+    original = training_handler._publish_predictions
+    order: list[str] = []
+
+    def spy(staging, container, run_id, out_dir, document):
+        publish = staging.publish_file
+
+        def recording(c, key, source):
+            order.append(key)
+            return publish(c, key, source)
+
+        monkeypatch.setattr(staging, "publish_file", recording)
+        original(staging, container, run_id, out_dir, document)
+
+    monkeypatch.setattr(training_handler, "_publish_predictions", spy)
+    monkeypatch.setattr(training_handler.subprocess, "Popen", lambda args, **kwargs: process(args))
+    monkeypatch.setattr(training_handler, "POLL_SECONDS", 0.0)
+
+    def handler(ctx, env):
+        _seed_inputs(env.blob._store, ctx.request)
+        result = training_handler.run_training(ctx)
+        if not ctx.cancelled:
+            store = env.blob._store
+            seen["result"] = result
+            seen["images"] = {
+                i: store.download_bytes(TRAINING_CONTAINER, keys.training_prediction_key(RUN_ID, i))
+                for i in range(1, 7)
+                if store.get_size(TRAINING_CONTAINER, keys.training_prediction_key(RUN_ID, i)) is not None
+            }
+            seen["document"] = store.get_size(TRAINING_CONTAINER, _key("sample-predictions")) is not None
+        return seen.get("result") or {}
+
+    assert_offloadable(JobKind.TRAINING_RUN, handler, _training_request(version=True), job_id=JOB_ID, run_id=RUN_ID)
+    return seen["result"], seen["images"], seen["document"], order
+
+
+def test_the_sample_images_are_uploaded_before_their_document(monkeypatch):
+    largest = JPEG + bytes(MAX_PREDICTION_BYTES - len(JPEG))
+    images = {1: JPEG, 2: largest}
+
+    result, stored, document, order = _run_samples(monkeypatch, _samples(images))
+
+    assert result["results"] == ["metrics-series", "sample-predictions"]
+    assert stored == images and document
+    assert order == [keys.training_prediction_key(RUN_ID, 1), keys.training_prediction_key(RUN_ID, 2), _key("sample-predictions")]
+
+
+@pytest.mark.parametrize(
+    "process",
+    [
+        pytest.param(_samples({1: JPEG, 2: JPEG + bytes(MAX_PREDICTION_BYTES)}), id="oversized"),
+        pytest.param(_samples({1: JPEG, 2: b"\x89PNG\r\n\x1a\n rest"}), id="not-a-jpeg"),
+        pytest.param(_samples({1: JPEG, 2: b""}), id="empty"),
+        pytest.param(_samples({1: JPEG}, indexes=[1, 2]), id="missing"),
+        pytest.param(_samples({1: JPEG, 2: JPEG}, link="image"), id="symlinked-image"),
+        pytest.param(_samples({1: JPEG, 2: JPEG}, link="folder"), id="symlinked-folder"),
+    ],
+)
+def test_an_unacceptable_image_drops_the_document_and_the_run_still_completes(monkeypatch, process):
+    result, stored, document, _ = _run_samples(monkeypatch, process)
+
+    assert result["results"] == ["metrics-series"]
+    assert stored == {} and not document
+    assert result["modelPath"] == f"blob://{TRAINING_CONTAINER}/{ARTIFACT_KEY}"
+
+
+def test_a_failed_image_upload_drops_the_document_and_the_run_still_completes(monkeypatch):
+    from cvf_core.blob import StagingArea
+
+    publish = StagingArea.publish_file
+
+    def failing(self, container, key, source):
+        if "/predictions/" in key:
+            raise RuntimeError("boom")
+        return publish(self, container, key, source)
+
+    monkeypatch.setattr(StagingArea, "publish_file", failing)
+    result, stored, document, _ = _run_samples(monkeypatch, _samples({1: JPEG}))
+
+    assert result["results"] == ["metrics-series"]
+    assert stored == {} and not document
+
+
+def test_an_image_the_system_reports_as_a_link_is_refused(monkeypatch):
+    # The real links above need a right that Windows does not give by default; this one runs everywhere.
+    is_symlink = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self.name == "2.jpg" or is_symlink(self))
+
+    result, stored, document, _ = _run_samples(monkeypatch, _samples({1: JPEG, 2: JPEG}))
+
+    assert result["results"] == ["metrics-series"]
+    assert stored == {} and not document
+
+
+# -- a training process that does not end well after its result ---------------
+
+
+@pytest.mark.parametrize("returncode", [-9, -11, 1], ids=["killed", "segfault", "error-exit"])
+def test_a_child_that_dies_after_writing_its_result_still_completes_the_run(monkeypatch, returncode):
+    class Process(ResultsProcess):
+        documents = {"metrics-series.json": _series([_point(1), _point(2), _point(3)])}
+
+        def __init__(self, args):
+            super().__init__(args)
+            self.returncode = returncode
+            # what it had drawn when it died: an image, no document and no entry in the manifest
+            folder = Path(json.loads(Path(args[-3]).read_text(encoding="utf-8"))["local_model_dir"]) / "predictions"
+            folder.mkdir()
+            (folder / "1.jpg").write_bytes(JPEG)
+
+    result, _, stored = _run(monkeypatch, Process)
+
+    assert result["results"] == ["metrics-series"]
+    assert set(stored) == {_key("metrics-series")}
+    assert result["modelPath"] == f"blob://{TRAINING_CONTAINER}/{ARTIFACT_KEY}"
+
+
+def test_a_child_that_stalls_after_its_result_is_stopped_and_the_run_completes(monkeypatch):
+    stopped = []
+
+    class Process(ResultsProcess):
+        documents = {"metrics-series.json": _series([_point(1), _point(2), _point(3)])}
+
+        def __init__(self, args):
+            super().__init__(args)
+            self.returncode = None  # still running
+
+    def stop(process):
+        stopped.append(process)
+        process.returncode = -9
+
+    monkeypatch.setattr(training_handler, "_kill", stop)
+    monkeypatch.setattr(training_handler, "AFTER_RESULT_SECONDS", 0.05)
+    # The kit's cancel pass keeps a running child until the handler terminates it.
+    result, _, stored = _run(monkeypatch, Process)
+
+    assert len(stopped) == 1
+    assert result["results"] == ["metrics-series"]
+    assert set(stored) == {_key("metrics-series")}
+    assert result["modelPath"] == f"blob://{TRAINING_CONTAINER}/{ARTIFACT_KEY}"

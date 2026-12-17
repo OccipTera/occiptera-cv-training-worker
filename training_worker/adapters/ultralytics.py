@@ -8,7 +8,11 @@ is passed through. Only the keys present in ``parameters`` are mapped, so a requ
 parameter out keeps Ultralytics' own behaviour.
 """
 
-from cvf_core.domain.training_results import confusion_matrix_document
+import time
+from pathlib import Path
+
+from cvf_core.domain.training_results import confusion_matrix_document, sample_predictions_document
+from training_worker import predictions
 
 # The augmentation levels as Ultralytics hyperparameters. 'standard' is Ultralytics' own default,
 # so it maps to nothing; 'off' turns every augmentation argument off.
@@ -68,6 +72,44 @@ class UltralyticsDetectAdapter:
                 values[metric_id] = value
         return values
 
+    def sample_predictions(self, trainer, class_names: list[str], weights: Path, out_dir: Path) -> list[dict]:
+        """Draw what ``weights`` find on a spread of validation frames into ``out_dir``; return the document, if any.
+
+        Frames the model trained on are never used. A frame that fails, or does not fit the size limit, is left out, and
+        no frame is started once the time budget is spent. Raises only for what stops the whole step.
+        """
+        frames = predictions.sample_frames(trainer.data["val"], trainer.data["train"]) if weights.is_file() else []
+        if not frames:
+            return []
+        deadline = time.monotonic() + predictions.TIME_BUDGET_SECONDS
+        from PIL import Image
+        from ultralytics import YOLO
+
+        model = YOLO(str(weights), task=trainer.args.task)
+        folder = out_dir / predictions.FOLDER
+        indexes: list[int] = []
+        for frame in frames:
+            if time.monotonic() >= deadline:
+                print("The time for sample predictions is spent; the rest are left out.", flush=True)
+                break
+            try:
+                with Image.open(frame) as opened:
+                    image = opened.convert("RGB")
+                (found,) = model.predict(
+                    source=image, conf=predictions.CONFIDENCE, imgsz=trainer.args.imgsz, device=trainer.device,
+                    save=False, verbose=False,
+                )
+                data = predictions.annotated_jpeg(image, _boxes(found), class_names)
+                if data is None:
+                    print("A sample prediction is over the size limit and was left out.", flush=True)
+                    continue
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / f"{len(indexes) + 1}.jpg").write_bytes(data)
+                indexes.append(len(indexes) + 1)
+            except Exception as exc:  # noqa: BLE001 - the other frames are still worth showing
+                print(f"A sample prediction was left out: {type(exc).__name__}: {exc}", flush=True)
+        return [sample_predictions_document(indexes)] if indexes else []
+
     def result_documents(self, trainer, class_names: list[str]) -> list[dict]:
         """The confusion matrix of the final validation of ``best.pt``, or nothing when there is none.
 
@@ -98,6 +140,20 @@ _VALIDATION_METRICS = {
     "metrics/mAP50(B)": "map50",
     "metrics/mAP50-95(B)": "map5095",
 }
+
+
+def _boxes(found) -> list[tuple[int, list[tuple[float, float]]]]:
+    """One result's boxes as (class id, corners) in the frame's pixels; oriented boxes keep their four corners."""
+    oriented = getattr(found, "obb", None)
+    if oriented is not None:
+        return [
+            (int(class_id), [(float(x), float(y)) for x, y in corners])
+            for class_id, corners in zip(oriented.cls.tolist(), oriented.xyxyxyxy.tolist())
+        ]
+    return [
+        (int(class_id), [(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
+        for class_id, (x1, y1, x2, y2) in zip(found.boxes.cls.tolist(), found.boxes.xyxy.tolist())
+    ]
 
 
 def _as_float(value) -> float | None:

@@ -5,6 +5,7 @@ neutrally; an adapter maps those values onto one framework's own training argume
 the framework's results back. The worker holds no framework knowledge beyond its adapter.
 """
 
+from pathlib import Path
 from typing import Protocol
 
 
@@ -23,4 +24,11 @@ class TrainingAdapter(Protocol):
 
     def result_documents(self, trainer, class_names: list[str]) -> list[dict]:
         """The typed result documents the trainer produced."""
+        ...
+
+    def sample_predictions(self, trainer, class_names: list[str], weights: Path, out_dir: Path) -> list[dict]:
+        """Predict a few frames with ``weights`` after training: the images go under ``out_dir``, the document is returned.
+
+        Called once the run's result is already written, so whatever happens here the run is complete.
+        """
         ...
