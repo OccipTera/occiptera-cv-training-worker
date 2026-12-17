@@ -595,3 +595,43 @@ def test_a_run_without_a_confusion_matrix_writes_only_the_series(tmp_path, monke
     }
     assert not (out_dir / "confusion-matrix.json").exists()
     assert any("No confusion matrix" in r["message"] for r in records)
+
+
+def test_the_adapter_is_given_the_output_folder_for_the_sample_predictions(tmp_path, monkeypatch, worker_env):
+    from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
+
+    folders = []
+
+    def write(self, trainer, class_names, folder):
+        folders.append(folder)
+        return [1, 2]
+
+    monkeypatch.setattr(UltralyticsDetectAdapter, "_write_predictions", write)
+    out_dir = tmp_path / "handed-over"
+    request = _worker_request(worker_env, "train-samples", local_model_dir=str(out_dir))
+    _, result, records, _ = _run_worker(tmp_path, monkeypatch, worker_env, request)
+
+    assert result["status"] == "completed"
+    assert folders == [out_dir / "predictions"]
+    listed = json.loads((out_dir / "results.json").read_text())["documents"]
+    assert [d["type"] for d in listed] == ["metrics-series", "sample-predictions"]
+    assert not any("No sample predictions" in r["message"] for r in records)
+
+
+@pytest.mark.parametrize("failing", ["_write_predictions", "result_documents"])
+def test_a_failing_prediction_step_leaves_the_run_complete(tmp_path, monkeypatch, worker_env, failing):
+    from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(UltralyticsDetectAdapter, failing, fail)
+    out_dir = tmp_path / "handed-over"
+    request = _worker_request(worker_env, "train-samples-fail", local_model_dir=str(out_dir))
+    _, result, records, exit_code = _run_worker(tmp_path, monkeypatch, worker_env, request)
+
+    assert result["status"] == "completed" and exit_code is None
+    assert (out_dir / "best.pt").is_file()
+    listed = json.loads((out_dir / "results.json").read_text())["documents"]
+    assert [d["type"] for d in listed] == ["metrics-series"]
+    assert any("No sample predictions" in r["message"] for r in records)

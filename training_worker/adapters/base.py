@@ -5,6 +5,7 @@ neutrally; an adapter maps those values onto one framework's own training argume
 the framework's results back. The worker holds no framework knowledge beyond its adapter.
 """
 
+from pathlib import Path
 from typing import Protocol
 
 
@@ -21,6 +22,10 @@ class TrainingAdapter(Protocol):
         """Contract metric ids to numbers for one finished epoch."""
         ...
 
-    def result_documents(self, trainer, class_names: list[str]) -> list[dict]:
-        """The typed result documents the trainer produced."""
+    def result_documents(self, trainer, class_names: list[str], out_dir: Path | None = None) -> list[dict]:
+        """The typed result documents the trainer produced.
+
+        The files a document lists go under ``out_dir``; without it, documents that need files are left out. A
+        document that cannot be made is left out rather than raised.
+        """
         ...

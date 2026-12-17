@@ -22,7 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from cvf_core.domain.training_results import (
+    CONFUSION_MATRIX,
     MAX_EPOCH_POINTS,
+    SAMPLE_PREDICTIONS,
     downsample,
     epoch_point,
     metrics_series_document,
@@ -457,9 +459,19 @@ def main() -> None:
 
         def on_train_end(trainer) -> None:
             # The final validation of best.pt has run: its confusion matrix is on the trainer's validator.
-            result_documents.extend(adapter.result_documents(trainer, class_names))
-            if not result_documents:
+            # Without a parent to publish them (no ``local_model_dir``) there is nowhere to put images.
+            out_dir = request.get("local_model_dir")
+            try:
+                result_documents.extend(
+                    adapter.result_documents(trainer, class_names, Path(str(out_dir)) if out_dir else None)
+                )
+            except Exception as exc:  # noqa: BLE001 - the weights are what matters; the results are optional
+                _log(log_file, run_id, f"The result documents could not be made: {exc}", level="warn", curated=True)
+            made = {document["type"] for document in result_documents}
+            if CONFUSION_MATRIX not in made:
                 _log(log_file, run_id, "No confusion matrix is available for this run.", curated=True)
+            if out_dir and SAMPLE_PREDICTIONS not in made:
+                _log(log_file, run_id, "No sample predictions are available for this run.", curated=True)
 
         def on_train_epoch_start(trainer) -> None:
             epoch = int(getattr(trainer, "epoch", epoch_state["done"]))

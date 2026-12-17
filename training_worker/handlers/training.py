@@ -22,6 +22,8 @@ from cvf_core.domain.training_results import (
     LIVE_POINTS,
     MAX_DOCUMENT_BYTES,
     MAX_EPOCH_POINTS,
+    MAX_PREDICTION_BYTES,
+    SAMPLE_PREDICTIONS,
     downsample,
     parse_result_document,
 )
@@ -33,6 +35,8 @@ from training_worker import training_service as legacy
 KILL_GRACE_SECONDS = 15
 POLL_SECONDS = 1.0
 RESULTS_MANIFEST = "results.json"
+PREDICTIONS_FOLDER = "predictions"
+JPEG_SIGNATURE = b"\xff\xd8\xff"
 
 
 def run_training(ctx: RunContext) -> dict:
@@ -222,8 +226,9 @@ def _publish_results(request: dict, run_id: str, out_dir: Path) -> list[str]:
 
     The manifest and the documents are data from the training process (on a user's machine, from anyone):
     each file is read from ``out_dir`` only, checked by core's ``parse_result_document`` and written to the
-    key the run id and the type dictate. A document that fails any step is logged and left out; the run, whose
-    weights are already published, is not failed by it.
+    key the run id and the type dictate. The images the sample predictions list are uploaded before their document.
+    A document that fails any step is logged and left out; the run, whose weights are already published, is not
+    failed by it.
     """
     from cvf_core.blob import StagingArea, keys
     from cvf_core.domain.training_contract import load_training_contract
@@ -251,8 +256,11 @@ def _publish_results(request: dict, run_id: str, out_dir: Path) -> list[str]:
                     raise ValueError("the document is a symlink")
                 if path.stat().st_size > MAX_DOCUMENT_BYTES:
                     raise ValueError("the document is too large")
-                if parse_result_document(contract, doc_type, path.read_bytes()) is None:
+                document = parse_result_document(contract, doc_type, path.read_bytes())
+                if document is None:
                     raise ValueError("the document does not fit its type")
+                if doc_type == SAMPLE_PREDICTIONS:
+                    _publish_predictions(staging, container, run_id, out_dir, document)
                 staging.publish_file(container, keys.training_results_key(run_id, doc_type), path)
             except Exception as exc:  # noqa: BLE001 - a result document never fails a run whose weights are published
                 print(f"[training {run_id}] result document {str(doc_type)[:40]!r} left out: {type(exc).__name__}", flush=True)
@@ -261,6 +269,30 @@ def _publish_results(request: dict, run_id: str, out_dir: Path) -> list[str]:
     except Exception as exc:  # noqa: BLE001 - a result document never fails a run whose weights are published
         print(f"[training {run_id}] result documents left out: {type(exc).__name__}", flush=True)
     return uploaded
+
+
+def _publish_predictions(staging, container: str, run_id: str, out_dir: Path, document: dict) -> None:
+    """Upload the images a parsed sample-predictions document lists, or none of them if any is not acceptable.
+
+    Each must be a regular JPEG file within the size cap, inside ``out_dir/predictions`` itself (no link leads
+    elsewhere); its key comes from the run id and its number.
+    """
+    from cvf_core.blob import keys
+
+    folder = out_dir.resolve() / PREDICTIONS_FOLDER
+    images: list[tuple[str, Path]] = []
+    for item in document["items"]:
+        path = out_dir / PREDICTIONS_FOLDER / item["file"]
+        if path.is_symlink() or path.resolve() != folder / item["file"] or not path.is_file():
+            raise ValueError("a prediction image is missing or is a link")
+        if path.stat().st_size > MAX_PREDICTION_BYTES:
+            raise ValueError("a prediction image is too large")
+        with path.open("rb") as stream:
+            if stream.read(len(JPEG_SIGNATURE)) != JPEG_SIGNATURE:
+                raise ValueError("a prediction image is not a JPEG")
+        images.append((keys.training_prediction_key(run_id, item["index"]), path))
+    for key, path in images:
+        staging.publish_file(container, key, path)
 
 
 def _live_points(metrics: list[dict]) -> list[dict]:

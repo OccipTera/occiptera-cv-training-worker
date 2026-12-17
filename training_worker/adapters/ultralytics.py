@@ -8,7 +8,10 @@ is passed through. Only the keys present in ``parameters`` are mapped, so a requ
 parameter out keeps Ultralytics' own behaviour.
 """
 
-from cvf_core.domain.training_results import confusion_matrix_document
+from pathlib import Path
+
+from cvf_core.domain.training_results import confusion_matrix_document, sample_predictions_document
+from training_worker import predictions
 
 # The augmentation levels as Ultralytics hyperparameters. 'standard' is Ultralytics' own default,
 # so it maps to nothing; 'off' turns every augmentation argument off.
@@ -68,10 +71,57 @@ class UltralyticsDetectAdapter:
                 values[metric_id] = value
         return values
 
-    def result_documents(self, trainer, class_names: list[str]) -> list[dict]:
-        """The confusion matrix of the final validation of ``best.pt``, or nothing when there is none.
+    def result_documents(self, trainer, class_names: list[str], out_dir: Path | None = None) -> list[dict]:
+        """The confusion matrix of the final validation of ``best.pt`` and, given ``out_dir``, the sample predictions.
 
-        Ultralytics fills ``matrix[predicted][true]`` with the last row and column for background (a
+        Either is left out when there is none. The sample predictions' images are written to ``out_dir``.
+        """
+        documents = self._confusion_matrix(trainer, class_names)
+        if out_dir is None:
+            return documents
+        try:
+            indexes = self._write_predictions(trainer, class_names, out_dir / predictions.FOLDER)
+            if indexes:
+                documents.append(sample_predictions_document(indexes))
+        except Exception as exc:  # noqa: BLE001 - a picture never fails a training run
+            print(f"Sample predictions left out: {type(exc).__name__}: {exc}", flush=True)
+        return documents
+
+    def _write_predictions(self, trainer, class_names: list[str], folder: Path) -> list[int]:
+        """Draw what ``best.pt`` finds on a spread of validation frames; return the image numbers written.
+
+        A frame that fails, or does not fit the size limit, is left out.
+        """
+        best = Path(trainer.best)
+        frames = predictions.sample_frames(trainer.data["val"]) if best.is_file() else []
+        if not frames:
+            return []
+        from PIL import Image
+        from ultralytics import YOLO
+
+        model = YOLO(str(best), task=trainer.args.task)
+        indexes: list[int] = []
+        for frame in frames:
+            try:
+                with Image.open(frame) as opened:
+                    image = opened.convert("RGB")
+                (found,) = model.predict(
+                    source=image, conf=predictions.CONFIDENCE, imgsz=trainer.args.imgsz, device=trainer.device,
+                    save=False, verbose=False,
+                )
+                data = predictions.annotated_jpeg(image, _boxes(found), class_names)
+                if data is None:
+                    print("A sample prediction is over the size limit and was left out.", flush=True)
+                    continue
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / f"{len(indexes) + 1}.jpg").write_bytes(data)
+                indexes.append(len(indexes) + 1)
+            except Exception as exc:  # noqa: BLE001 - the other frames are still worth showing
+                print(f"A sample prediction was left out: {type(exc).__name__}: {exc}", flush=True)
+        return indexes
+
+    def _confusion_matrix(self, trainer, class_names: list[str]) -> list[dict]:
+        """Ultralytics fills ``matrix[predicted][true]`` with the last row and column for background (a
         missed object, a false alarm); the contract wants true classes in rows, so it is transposed.
         """
         validator = getattr(trainer, "validator", None)
@@ -98,6 +148,20 @@ _VALIDATION_METRICS = {
     "metrics/mAP50(B)": "map50",
     "metrics/mAP50-95(B)": "map5095",
 }
+
+
+def _boxes(found) -> list[tuple[int, list[tuple[float, float]]]]:
+    """One result's boxes as (class id, corners) in the frame's pixels; oriented boxes keep their four corners."""
+    oriented = getattr(found, "obb", None)
+    if oriented is not None:
+        return [
+            (int(class_id), [(float(x), float(y)) for x, y in corners])
+            for class_id, corners in zip(oriented.cls.tolist(), oriented.xyxyxyxy.tolist())
+        ]
+    return [
+        (int(class_id), [(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
+        for class_id, (x1, y1, x2, y2) in zip(found.boxes.cls.tolist(), found.boxes.xyxy.tolist())
+    ]
 
 
 def _as_float(value) -> float | None:
