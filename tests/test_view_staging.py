@@ -126,7 +126,9 @@ def test_a_layout_that_needs_masks_refuses_a_request_without_them(seeded, tmp_pa
 
 
 def test_a_frame_whose_box_was_corrected_away_from_its_mask_is_left_out_and_said_so(seeded, tmp_path):
-    request = seeded(_version_files(second_row=MOVED_ROW))
+    files = _version_files(second_row=MOVED_ROW)
+    files["split.json"] = json.dumps({"train": [1], "val": [0]}).encode()
+    request = seeded(files)
 
     staged, ctx, _ = _stage(request, tmp_path, "yolo-polygons")
 

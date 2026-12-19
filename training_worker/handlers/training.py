@@ -346,7 +346,10 @@ def stage_training_view(request: dict, scratch_dir: Path, ctx: RunContext, layou
     ctx.check_cancel()
     data_dir = scratch_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
-    summary = build_view(layout, version_dir, data_dir)
+    try:
+        summary = build_view(layout, version_dir, data_dir)
+    except ValueError as exc:
+        raise NonRetryable(NO_OUTLINES if "left out" in str(exc) else str(exc)) from exc
     if summary.label_files == 0:
         raise NonRetryable(NO_OUTLINES if summary.left_out else NO_LABELS)
     note = outline_summary_message(summary)
