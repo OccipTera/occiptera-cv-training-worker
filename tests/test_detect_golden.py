@@ -40,6 +40,7 @@ class RecordingProcess(ResultsProcess):
         RECORDED.clear()
         RECORDED["args"] = list(args)
         RECORDED["kwargs"] = dict(kwargs)
+        RECORDED["environ"] = dict(os.environ)
         RECORDED["request"] = request
         RECORDED["staged"] = {
             path.relative_to(data_dir).as_posix(): path.read_text(encoding="utf-8")
@@ -83,7 +84,7 @@ def test_a_detect_run_stages_and_starts_exactly_as_before(monkeypatch):
     assert [Path(a).name for a in args[2:]] == ["request.json", "result.json", "worker.log.jsonl"]
     assert all(a.startswith(scratch) for a in args[2:])
     assert RECORDED["kwargs"].get("start_new_session") is (os.name != "nt")
-    assert RECORDED["kwargs"].get("env") in (None, dict(os.environ))
+    assert RECORDED["kwargs"].get("env") in (None, RECORDED["environ"])
 
     # what is staged: the labels and the split with contiguous class ids, and data.yaml; no masks
     assert sorted(RECORDED["staged"]) == ["data.yaml", "labels/000000.txt", "labels/000001.txt", "split.json"]
