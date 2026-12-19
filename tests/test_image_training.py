@@ -71,6 +71,9 @@ def test_a_segment_run_trains_on_a_polygon_dataset_and_produces_the_documents(tm
 
     seen = {}
     model.add_callback("on_train_end", lambda trainer: seen.update(trainer=trainer))
+    # The worker reads the epoch's numbers when the epoch ends; at the end of training the metrics are those of the final
+    # validation of best.pt, which carry no losses.
+    model.add_callback("on_fit_epoch_end", lambda trainer: seen.setdefault("values", adapter.epoch_metrics(trainer)))
     model.train(
         data=str(data_yaml), project=str(tmp_path / "runs"), name="seg", exist_ok=True,
         device="cpu", workers=0,
@@ -79,7 +82,7 @@ def test_a_segment_run_trains_on_a_polygon_dataset_and_produces_the_documents(tm
     trainer = seen["trainer"]
 
     contract = load_training_contract()
-    values = adapter.epoch_metrics(trainer)
+    values = seen["values"]
     assert set(values) == {metric.id for metric in contract.metrics_for(adapter.family)}
 
     for document in adapter.result_documents(trainer, ["thing"]):
