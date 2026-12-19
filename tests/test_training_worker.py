@@ -398,6 +398,22 @@ def test_worker_fails_before_downloading_for_an_unknown_family(
     assert not any("Downloading" in item for item in messages)
 
 
+def test_the_task_gate_accepts_segment_and_refuses_anything_else(
+    tmp_path, monkeypatch, worker_env
+):
+    """The runner accepts the segment task the handler sets for the segment family, and nothing else."""
+    _, result, _, exit_code = _run_worker(
+        tmp_path / "segment", monkeypatch, worker_env, _worker_request(worker_env, "train-gate-segment", task="segment")
+    )
+    assert result["status"] == "completed" and exit_code is None
+
+    _, result, _, exit_code = _run_worker(
+        tmp_path / "classify", monkeypatch, worker_env, _worker_request(worker_env, "train-gate-classify", task="classify")
+    )
+    assert result["status"] == "failed" and exit_code == 1
+    assert "Unsupported YOLO task type: classify" in result["error"]
+
+
 def test_worker_preserves_aborted_message_for_missing_dataset(
     tmp_path, monkeypatch, worker_env
 ):

@@ -26,11 +26,25 @@ _AUGMENTATION_LIGHT = {
 }
 _AUGMENTATION_STRONG = {"degrees": 10, "scale": 0.7, "mixup": 0.15}
 
+# Ultralytics' own names for what the contract calls trainBoxLoss and so on; they live here only.
+_TRAIN_LOSSES = {"box_loss": "trainBoxLoss", "cls_loss": "trainClsLoss"}
+_VALIDATION_METRICS = {
+    "val/box_loss": "valBoxLoss",
+    "val/cls_loss": "valClsLoss",
+    "metrics/precision(B)": "precision",
+    "metrics/recall(B)": "recall",
+    "metrics/mAP50(B)": "map50",
+    "metrics/mAP50-95(B)": "map5095",
+}
+
 
 class UltralyticsDetectAdapter:
     """Maps the neutral parameters of the ``ultralytics.detect`` family onto YOLO training arguments."""
 
     family = "ultralytics.detect"
+    # The metric mapping is an overridable hook: the segment adapter widens both tables with its mask keys.
+    _train_losses = _TRAIN_LOSSES
+    _validation_metrics = _VALIDATION_METRICS
 
     def framework_args(self, parameters: dict) -> dict:
         args: dict = {}
@@ -62,11 +76,11 @@ class UltralyticsDetectAdapter:
         """The finished epoch's numbers keyed by contract metric id (those Ultralytics reported)."""
         values: dict[str, float] = {}
         losses = _named_values(getattr(trainer, "tloss", None), getattr(trainer, "loss_names", None))
-        for name, metric_id in _TRAIN_LOSSES.items():
+        for name, metric_id in self._train_losses.items():
             if name in losses:
                 values[metric_id] = losses[name]
         metrics = getattr(trainer, "metrics", None) or {}
-        for name, metric_id in _VALIDATION_METRICS.items():
+        for name, metric_id in self._validation_metrics.items():
             value = _as_float(metrics.get(name)) if hasattr(metrics, "get") else None
             if value is not None:
                 values[metric_id] = value
@@ -128,18 +142,6 @@ class UltralyticsDetectAdapter:
         if len(rows) != len(classes) or any(len(row) != len(classes) for row in rows):
             return []
         return [confusion_matrix_document(classes, rows)]
-
-
-# Ultralytics' own names for what the contract calls trainBoxLoss and so on; they live here only.
-_TRAIN_LOSSES = {"box_loss": "trainBoxLoss", "cls_loss": "trainClsLoss"}
-_VALIDATION_METRICS = {
-    "val/box_loss": "valBoxLoss",
-    "val/cls_loss": "valClsLoss",
-    "metrics/precision(B)": "precision",
-    "metrics/recall(B)": "recall",
-    "metrics/mAP50(B)": "map50",
-    "metrics/mAP50-95(B)": "map5095",
-}
 
 
 def _boxes(found) -> list[tuple[int, list[tuple[float, float]]]]:

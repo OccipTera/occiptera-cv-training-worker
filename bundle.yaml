@@ -7,5 +7,5 @@ python: "3.12"
 lockFile: bundle.lock.txt
 torch: { version: "2.13.0", vision: "0.28.0", cuda: "13.0" }
 codePackages: [training_worker, cvf_core]
-# No model weights are shipped: the YOLO base weights (yolov8n/s/m, yolo26n/s/m, detect and -obb) and the plotting font (Arial.ttf)
+# No model weights are shipped: the YOLO base weights (yolov8n/s/m, yolo26n/s/m, detect and -obb, and yolo26n/s/m-seg for segmentation) and the plotting font (Arial.ttf)
 # are not in the bundle yet; where they come from at run time is an open question for the lead.

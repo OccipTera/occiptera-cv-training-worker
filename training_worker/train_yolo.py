@@ -201,7 +201,9 @@ def _write_results(out_dir: Path, adapter, points: list[dict], documents: list[d
     """
     from cvf_core.domain.training_contract import load_training_contract
 
-    best_id = load_training_contract().best
+    contract = load_training_contract()
+    family = contract.family(adapter.family)
+    best_id = (family.best if family is not None else None) or contract.best
     best_epoch = _best_epoch(points, best_id)
     best_point = next((p for p in points if p["epoch"] == best_epoch), {})
     final = {k: v for k, v in best_point.items() if k not in ("epoch", "boxLoss")}
@@ -420,7 +422,7 @@ def main() -> None:
             curated=True,
         )
 
-        if task_type not in {"detect", "obb"}:
+        if task_type not in {"detect", "segment", "obb"}:
             raise ValueError(f"Unsupported YOLO task type: {task_type}")
         weights_name = f"{model_id}-obb.pt" if task_type == "obb" else f"{model_id}.pt"
         _log(log_file, run_id, f"Loading base model '{weights_name}'…", curated=True)

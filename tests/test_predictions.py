@@ -17,6 +17,7 @@ from cvf_core.domain.training_contract import load_training_contract
 from cvf_core.domain.training_results import MAX_PREDICTION_BYTES, parse_result_document
 from training_worker import predictions
 from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
+from training_worker.adapters.ultralytics_segment import UltralyticsSegmentAdapter
 
 
 def _frames(folder, count, size=(320, 240)):
@@ -110,10 +111,19 @@ def _found(oriented=False):
     return SimpleNamespace(boxes=None, obb=SimpleNamespace(cls=_Array([0.0]), xyxyxyxy=_Array(corners)))
 
 
+def _segment_found(polygons, classes, confidences, xyxyn):
+    """A fake segmentation result: normalised polygons (``masks.xyn``) and boxes (``cls``, ``conf``, ``xyxyn``)."""
+    return SimpleNamespace(
+        masks=SimpleNamespace(xyn=_Array(polygons)),
+        boxes=SimpleNamespace(cls=_Array(classes), conf=_Array(confidences), xyxyn=_Array(xyxyn)),
+        obb=None,
+    )
+
+
 @pytest.fixture
 def model(monkeypatch):
-    """A fake ``ultralytics.YOLO``; ``fail_on`` holds the calls (from 1) that raise."""
-    state = SimpleNamespace(calls=[], loaded=[], fail_on=set(), oriented=False)
+    """A fake ``ultralytics.YOLO``; ``fail_on`` holds the calls (from 1) that raise, ``found`` replaces the result."""
+    state = SimpleNamespace(calls=[], loaded=[], fail_on=set(), oriented=False, found=None)
 
     class FakeYolo:
         def __init__(self, weights, task):
@@ -123,23 +133,31 @@ def model(monkeypatch):
             state.calls.append(kwargs)
             if len(state.calls) in state.fail_on:
                 raise RuntimeError("boom")
-            return [_found(state.oriented)]
+            return [state.found if state.found is not None else _found(state.oriented)]
 
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=FakeYolo))
     return state
 
 
-def _trainer(tmp_path, frames):
+def _trainer(tmp_path, frames, task="detect"):
     best = tmp_path / "best.pt"
     best.write_bytes(b"weights")
     return SimpleNamespace(
         weights=best, data={"val": str(_frames(tmp_path / "val", frames)), "train": str(tmp_path / "train")}, device="cpu",
-        args=SimpleNamespace(imgsz=320, task="detect"),
+        args=SimpleNamespace(imgsz=320, task=task),
     )
 
 
 def _documents(tmp_path, trainer):
     documents = UltralyticsDetectAdapter().sample_predictions(trainer, ["car", "bus"], trainer.weights, tmp_path / "out")
+    contract = load_training_contract()
+    for document in documents:
+        assert parse_result_document(contract, document["type"], json.dumps(document).encode()) == document
+    return documents
+
+
+def _segment_documents(tmp_path, trainer):
+    documents = UltralyticsSegmentAdapter().sample_predictions(trainer, ["car", "bus"], trainer.weights, tmp_path / "out")
     contract = load_training_contract()
     for document in documents:
         assert parse_result_document(contract, document["type"], json.dumps(document).encode()) == document
@@ -214,3 +232,64 @@ def test_a_model_that_cannot_be_loaded_raises_for_the_runner_to_catch(tmp_path, 
     monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=broken))
     with pytest.raises(RuntimeError):
         _documents(tmp_path, _trainer(tmp_path, 3))
+
+
+def test_segment_sample_predictions_write_clean_jpegs_and_a_sample_masks_document(tmp_path, model):
+    """The JPEGs carry nothing drawn on them; the outlines travel as a sample-masks document."""
+    polygon = [[0.1, 0.1], [0.5, 0.1], [0.5, 0.5], [0.1, 0.5]]
+    model.found = _segment_found([polygon], [0], [0.9], [[0.1, 0.1, 0.5, 0.5]])
+
+    (predictions_document, masks_document) = _segment_documents(tmp_path, _trainer(tmp_path, 2, task="segment"))
+
+    assert predictions_document["type"] == "sample-predictions"
+    assert masks_document["type"] == "sample-masks"
+    assert masks_document["classes"] == ["car", "bus"]
+    assert [item["index"] for item in masks_document["items"]] == [1, 2]
+    assert model.calls[0]["conf"] == predictions.CONFIDENCE
+    for index in (1, 2):
+        written = (tmp_path / "out" / "predictions" / f"{index}.jpg").read_bytes()
+        # Clean: exactly what clean_jpeg encodes from the frame, with nothing drawn on it.
+        assert written == predictions.clean_jpeg(Image.open(tmp_path / "val" / f"frame_{index - 1:03d}.jpg").convert("RGB"))
+        (item,) = [i for i in masks_document["items"] if i["index"] == index]
+        assert (item["width"], item["height"]) == (320, 240)
+        (detection,) = item["detections"]
+        assert detection["classId"] == 0 and detection["confidence"] == 0.9
+        assert detection["box"] == [0.1, 0.1, 0.5, 0.5]
+        assert detection["polygon"] == polygon
+
+
+def test_a_polygon_of_500_points_is_reduced_to_at_most_200(tmp_path, model):
+    """Every k-th point is kept (k = ceil(n / 200)), the first one included, so the outline keeps its shape."""
+    polygon = [[i / 500, 0.5] for i in range(500)]
+    model.found = _segment_found([polygon], [0], [0.9], [[0.0, 0.0, 1.0, 1.0]])
+
+    (_, masks_document) = _segment_documents(tmp_path, _trainer(tmp_path, 1, task="segment"))
+
+    (detection,) = masks_document["items"][0]["detections"]
+    assert len(detection["polygon"]) == 167  # every 3rd point of 500: 0, 3, ..., 498
+    assert detection["polygon"][0] == [0.0, 0.5]
+    assert detection["polygon"][1] == [0.006, 0.5]
+    assert detection["polygon"][-1] == [0.996, 0.5]
+
+
+def test_sixty_detections_become_fifty_highest_confidence_first(tmp_path, model):
+    count = 60
+    polygons = [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]] for _ in range(count)]
+    model.found = _segment_found(
+        polygons, [i % 2 for i in range(count)], [i / count for i in range(count)],
+        [[0.0, 0.0, 1.0, 1.0] for _ in range(count)],
+    )
+
+    (_, masks_document) = _segment_documents(tmp_path, _trainer(tmp_path, 1, task="segment"))
+
+    detections = masks_document["items"][0]["detections"]
+    assert len(detections) == 50
+    assert [d["confidence"] for d in detections] == [round(i / count, 4) for i in range(count - 1, count - 51, -1)]
+
+
+def test_a_frame_without_masks_gives_an_item_with_no_detections(tmp_path, model):
+    model.found = SimpleNamespace(masks=None, boxes=None, obb=None)
+
+    (_, masks_document) = _segment_documents(tmp_path, _trainer(tmp_path, 1, task="segment"))
+
+    assert masks_document["items"] == [{"index": 1, "width": 320, "height": 240, "detections": []}]
