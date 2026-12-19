@@ -201,7 +201,9 @@ def _write_results(out_dir: Path, adapter, points: list[dict], documents: list[d
     """
     from cvf_core.domain.training_contract import load_training_contract
 
-    best_id = load_training_contract().best
+    contract = load_training_contract()
+    family = contract.family(adapter.family)
+    best_id = (family.best if family is not None else None) or contract.best
     best_epoch = _best_epoch(points, best_id)
     best_point = next((p for p in points if p["epoch"] == best_epoch), {})
     final = {k: v for k, v in best_point.items() if k not in ("epoch", "boxLoss")}

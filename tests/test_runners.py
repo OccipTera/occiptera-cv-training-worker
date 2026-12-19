@@ -220,7 +220,16 @@ def _link(link: Path, target: Path) -> None:
         pytest.skip("the OS refuses to create symlinks")
 
 
-@pytest.mark.parametrize("content", [b"[1, 2, 3]", b"\xff\xfe\x00binary", b'{"status": "completed", "pad": "' + b"x" * 1_100_000 + b'"}', b"nonsense"])
+# Short ids: pytest puts the parameter id in an environment variable, which Windows caps at 32767 characters.
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(b"[1, 2, 3]", id="list"),
+        pytest.param(b"\xff\xfe\x00binary", id="binary"),
+        pytest.param(b'{"status": "completed", "pad": "' + b"x" * 1_100_000 + b'"}', id="oversized"),
+        pytest.param(b"nonsense", id="nonsense"),
+    ],
+)
 def test_polling_a_hostile_result_file_never_raises_and_never_counts_as_completed(tmp_path, content):
     out = tmp_path / "out"
     out.mkdir()
@@ -362,3 +371,24 @@ def _consume_events(tmp_path, records, external):
     log = tmp_path / "events-x.jsonl"
     log.write_bytes(_lines(*records))
     training_handler._consume_log(_ctx(), "train-x", log, None, {"offset": 0, "seq": 0}, [], 0.0, ("precision",), external)
+
+
+def _write_series(tmp_path, family, points):
+    from training_worker import train_yolo
+    from training_worker.adapters import adapter_for
+
+    train_yolo._write_results(tmp_path, adapter_for(family), points, [])
+    return json.loads((tmp_path / "metrics-series.json").read_text(encoding="utf-8"))
+
+
+def test_the_best_epoch_follows_the_best_metric_of_the_family(tmp_path):
+    points = [
+        {"epoch": 1, "map5095": 0.9, "maskMap5095": 0.2},
+        {"epoch": 2, "map5095": 0.3, "maskMap5095": 0.7},
+    ]
+    segment = _write_series(tmp_path, "ultralytics.segment", points)
+    assert segment["bestEpoch"] == 2
+    assert segment["final"]["maskMap5095"] == 0.7
+    detect = _write_series(tmp_path, "ultralytics.detect", points)
+    assert detect["bestEpoch"] == 1
+    assert detect["final"]["map5095"] == 0.9
