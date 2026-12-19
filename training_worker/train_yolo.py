@@ -420,7 +420,7 @@ def main() -> None:
             curated=True,
         )
 
-        if task_type not in {"detect", "obb"}:
+        if task_type not in {"detect", "segment", "obb"}:
             raise ValueError(f"Unsupported YOLO task type: {task_type}")
         weights_name = f"{model_id}-obb.pt" if task_type == "obb" else f"{model_id}.pt"
         _log(log_file, run_id, f"Loading base model '{weights_name}'…", curated=True)

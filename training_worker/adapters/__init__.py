@@ -8,14 +8,25 @@ from collections.abc import Callable
 
 from training_worker.adapters.base import TrainingAdapter
 from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
+from training_worker.adapters.ultralytics_segment import UltralyticsSegmentAdapter
 
-__all__ = ["ADAPTERS", "DEFAULT_FAMILY", "TrainingAdapter", "UltralyticsDetectAdapter", "adapter_for"]
+__all__ = [
+    "ADAPTERS",
+    "DEFAULT_FAMILY",
+    "TrainingAdapter",
+    "UltralyticsDetectAdapter",
+    "UltralyticsSegmentAdapter",
+    "adapter_for",
+]
 
 
 DEFAULT_FAMILY = "ultralytics.detect"
 
 # The registry: one factory per training family. A new family is one entry here plus its adapter module.
-ADAPTERS: dict[str, Callable[[], TrainingAdapter]] = {DEFAULT_FAMILY: UltralyticsDetectAdapter}
+ADAPTERS: dict[str, Callable[[], TrainingAdapter]] = {
+    DEFAULT_FAMILY: UltralyticsDetectAdapter,
+    "ultralytics.segment": UltralyticsSegmentAdapter,
+}
 
 
 def adapter_for(family: str | None) -> TrainingAdapter:

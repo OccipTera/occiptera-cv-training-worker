@@ -15,9 +15,10 @@ from cvf_core.domain.training_results import parse_result_document
 from training_worker.adapters import adapter_for
 from training_worker.adapters.base import TrainingAdapter
 from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
+from training_worker.adapters.ultralytics_segment import UltralyticsSegmentAdapter
 
 # Every adapter the worker ships; the shared tests below run against each one.
-ADAPTERS: list[TrainingAdapter] = [UltralyticsDetectAdapter()]
+ADAPTERS: list[TrainingAdapter] = [UltralyticsDetectAdapter(), UltralyticsSegmentAdapter()]
 
 
 def _valid_value(parameter) -> object:
@@ -85,6 +86,7 @@ def test_patience_is_sent_only_when_given():
 def test_adapter_for_resolves_the_family():
     assert isinstance(adapter_for(None), UltralyticsDetectAdapter)
     assert isinstance(adapter_for("ultralytics.detect"), UltralyticsDetectAdapter)
+    assert isinstance(adapter_for("ultralytics.segment"), UltralyticsSegmentAdapter)
     with pytest.raises(ValueError, match="unknown training family 'nope'"):
         adapter_for("nope")
 
@@ -191,14 +193,22 @@ class _Matrix:
         return self.rows
 
 
-def _trainer(matrix=None):
+def _trainer(matrix=None, family="ultralytics.detect"):
+    """A fake trainer; ``family`` adds the losses and metrics that family's models report (segment adds the mask ones)."""
+    segment = family == "ultralytics.segment"
+    metrics = {
+        "metrics/precision(B)": 0.8, "metrics/recall(B)": 0.7, "metrics/mAP50(B)": 0.75,
+        "metrics/mAP50-95(B)": 0.5, "val/box_loss": 0.4, "val/cls_loss": 0.5, "val/dfl_loss": 0.6,
+    }
+    if segment:
+        metrics.update({
+            "metrics/precision(M)": 0.85, "metrics/recall(M)": 0.75, "metrics/mAP50(M)": 0.8,
+            "metrics/mAP50-95(M)": 0.55, "val/seg_loss": 0.45,
+        })
     return SimpleNamespace(
-        tloss=[0.1, 0.2, 0.3],
-        loss_names=["box_loss", "cls_loss", "dfl_loss"],
-        metrics={
-            "metrics/precision(B)": 0.8, "metrics/recall(B)": 0.7, "metrics/mAP50(B)": 0.75,
-            "metrics/mAP50-95(B)": 0.5, "val/box_loss": 0.4, "val/cls_loss": 0.5, "val/dfl_loss": 0.6,
-        },
+        tloss=[0.1, 0.2, 0.3] + ([0.4] if segment else []),
+        loss_names=["box_loss", "cls_loss", "dfl_loss"] + (["seg_loss"] if segment else []),
+        metrics=metrics,
         validator=SimpleNamespace(confusion_matrix=None if matrix is None else SimpleNamespace(matrix=matrix)),
     )
 
@@ -206,7 +216,7 @@ def _trainer(matrix=None):
 @pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda adapter: adapter.family)
 def test_every_epoch_metric_id_is_in_the_contract(adapter):
     contract = load_training_contract()
-    values = adapter.epoch_metrics(_trainer())
+    values = adapter.epoch_metrics(_trainer(family=adapter.family))
     assert values and set(values) <= set(contract.metric_ids)
     assert {m.id for m in contract.metrics_for(adapter.family)} == set(values)
 
@@ -216,6 +226,17 @@ def test_epoch_metrics_map_the_ultralytics_names():
     assert values == {
         "trainBoxLoss": 0.1, "trainClsLoss": 0.2, "valBoxLoss": 0.4, "valClsLoss": 0.5,
         "precision": 0.8, "recall": 0.7, "map50": 0.75, "map5095": 0.5,
+    }
+
+
+def test_epoch_metrics_map_the_segment_names():
+    """The segment adapter adds the mask losses and the ``(M)`` metrics beside the detection ones."""
+    values = UltralyticsSegmentAdapter().epoch_metrics(_trainer(family="ultralytics.segment"))
+    assert values == {
+        "trainBoxLoss": 0.1, "trainClsLoss": 0.2, "trainSegLoss": 0.4,
+        "valBoxLoss": 0.4, "valClsLoss": 0.5, "valSegLoss": 0.45,
+        "precision": 0.8, "recall": 0.7, "map50": 0.75, "map5095": 0.5,
+        "maskPrecision": 0.85, "maskRecall": 0.75, "maskMap50": 0.8, "maskMap5095": 0.55,
     }
 
 

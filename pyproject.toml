@@ -3,6 +3,8 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [".", "training_worker"]
+markers = ["slow: a real training run; the default run deselects it"]
+addopts = "-m 'not slow'"
 
 [tool.ruff]
 line-length = 110

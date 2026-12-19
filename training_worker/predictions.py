@@ -61,13 +61,9 @@ def annotated_jpeg(image, boxes: list[tuple[int, list[tuple[float, float]]]], cl
     A box is its class id and its corners in the image's own pixels. The picture is shrunk to at most ``MAX_SIDE`` on
     its long side (never enlarged). Returns None when even the lowest quality is over ``MAX_PREDICTION_BYTES``.
     """
-    from PIL import Image, ImageDraw
+    from PIL import ImageDraw
 
-    scale = min(1.0, MAX_SIDE / max(image.size))
-    picture = image.convert("RGB")
-    if scale < 1.0:
-        size = (max(1, round(picture.width * scale)), max(1, round(picture.height * scale)))
-        picture = picture.resize(size, Image.LANCZOS)
+    picture, scale = _shrunk(image)
     draw = ImageDraw.Draw(picture)
     line = max(2, round(max(picture.size) / 400))
     font = _font(max(12, round(max(picture.size) / 55)))
@@ -90,6 +86,34 @@ def annotated_jpeg(image, boxes: list[tuple[int, list[tuple[float, float]]]], cl
         draw.rectangle([x, y, x + width, y + height], fill=colour)
         draw.text((x + line - box[0], y + line - box[1]), text, font=font, fill=(255, 255, 255))
 
+    return _encode_jpeg(picture)
+
+
+def clean_jpeg(image) -> bytes | None:
+    """``image`` (a Pillow image) as a JPEG within the size limits, with nothing drawn on it.
+
+    The picture is shrunk to at most ``MAX_SIDE`` on its long side (never enlarged), exactly as ``annotated_jpeg``
+    shrinks it, so the written file's pixel size is the same. Returns None when even the lowest quality is over
+    ``MAX_PREDICTION_BYTES``.
+    """
+    picture, _ = _shrunk(image)
+    return _encode_jpeg(picture)
+
+
+def _shrunk(image):
+    """``image`` as an RGB picture at most ``MAX_SIDE`` on its long side (never enlarged), and the scale applied."""
+    from PIL import Image
+
+    scale = min(1.0, MAX_SIDE / max(image.size))
+    picture = image.convert("RGB")
+    if scale < 1.0:
+        size = (max(1, round(picture.width * scale)), max(1, round(picture.height * scale)))
+        picture = picture.resize(size, Image.LANCZOS)
+    return picture, scale
+
+
+def _encode_jpeg(picture) -> bytes | None:
+    """``picture`` as a JPEG, lowering the quality until it fits the size limit; None when none fits."""
     for quality in QUALITIES:
         buffer = io.BytesIO()
         picture.save(buffer, format="JPEG", quality=quality)
