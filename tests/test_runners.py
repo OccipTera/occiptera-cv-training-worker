@@ -208,3 +208,157 @@ def test_a_result_file_core_refuses_fails_the_run_and_a_missing_one_does_not(tmp
         training_handler._parse_runner_result(result, out)
     result.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
     assert training_handler._parse_runner_result(result, out).status == "completed"
+
+
+# -- an untrusted result file, manifest and event stream ------------------------
+
+
+def _link(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("the OS refuses to create symlinks")
+
+
+@pytest.mark.parametrize("content", [b"[1, 2, 3]", b"\xff\xfe\x00binary", b'{"status": "completed", "pad": "' + b"x" * 1_100_000 + b'"}', b"nonsense"])
+def test_polling_a_hostile_result_file_never_raises_and_never_counts_as_completed(tmp_path, content):
+    out = tmp_path / "out"
+    out.mkdir()
+    result = tmp_path / "result.json"
+    result.write_bytes(content)
+    assert training_handler._completed(result, out) is False
+
+
+def test_polling_never_follows_a_result_link(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    real = tmp_path / "real.json"
+    real.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    result = tmp_path / "result.json"
+    _link(result, real)
+    assert training_handler._completed(result, out) is False
+    result.unlink()
+    real.replace(result)
+    assert training_handler._completed(result, out) is True
+
+
+def _publish(worker_env, monkeypatch, out):
+    from cvf_core.worker import job_io
+
+    monkeypatch.setattr(job_io, "_blob_client", lambda: worker_env.blob_client)
+    container = worker_env.settings.blob.training_container
+    return training_handler._publish_results({"artifact_container": container}, "train-x", out), container
+
+
+def _series_bytes() -> bytes:
+    from cvf_core.domain.training_results import metrics_series_document
+
+    return json.dumps(metrics_series_document([epoch_point(1, {"precision": 0.5})], {}, 1)).encode()
+
+
+def test_a_huge_manifest_uploads_nothing(worker_env, monkeypatch, tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "metrics-series.json").write_bytes(_series_bytes())
+    (out / "results.json").write_bytes(b'{"documents": [], "pad": "' + b"x" * 1_200_000 + b'"}')
+    uploaded, _ = _publish(worker_env, monkeypatch, out)
+    assert uploaded == []
+
+
+def test_a_symlinked_manifest_uploads_nothing(worker_env, monkeypatch, tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "metrics-series.json").write_bytes(_series_bytes())
+    (tmp_path / "manifest-source.json").write_text(json.dumps({"documents": [{"type": "metrics-series", "file": "metrics-series.json"}]}))
+    _link(out / "results.json", tmp_path / "manifest-source.json")
+    uploaded, _ = _publish(worker_env, monkeypatch, out)
+    assert uploaded == []
+
+
+def test_a_good_manifest_still_uploads_its_document(worker_env, monkeypatch, tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "metrics-series.json").write_bytes(_series_bytes())
+    (out / "results.json").write_text(json.dumps({"documents": [{"type": "metrics-series", "file": "metrics-series.json"}]}))
+    uploaded, _ = _publish(worker_env, monkeypatch, out)
+    assert uploaded == ["metrics-series"]
+
+
+def _plan(weights="catalog"):
+    return type("Plan", (), {"weights": weights})()
+
+
+def _weights_catalog(monkeypatch, tmp_path, opener):
+    from functools import partial
+
+    from stub_support import STUB_MODEL, install_stub
+
+    from cvf_core.downloads import ensure_file
+
+    install_stub(monkeypatch, tmp_path)
+    monkeypatch.setattr(training_handler, "ensure_file", partial(ensure_file, opener=opener))
+    return {"modelId": STUB_MODEL, "run_id": "train-x"}
+
+
+def test_a_refused_weights_download_is_final_and_a_failed_fetch_is_retried(monkeypatch, tmp_path):
+    from stub_support import FakeOpener
+
+    request = _weights_catalog(monkeypatch, tmp_path, FakeOpener(b"not the pinned file"))
+    with pytest.raises(NonRetryable):
+        training_handler._stage_base_weights(request, _plan())
+
+    def unreachable(url, timeout=None):
+        raise OSError("connection reset")
+
+    request = _weights_catalog(monkeypatch, tmp_path, unreachable)
+    with pytest.raises(RuntimeError) as caught:
+        training_handler._stage_base_weights(request, _plan())
+    assert not isinstance(caught.value, NonRetryable) and "reset" not in str(caught.value)
+
+
+def _published(monkeypatch):
+    seen = []
+    monkeypatch.setattr(training_handler.legacy, "EVENT_SINK", lambda level, event, message, tenant, seq, meta: seen.append((level, event, meta)))
+    return seen
+
+
+def _lines(*records) -> bytes:
+    return b"".join(json.dumps(r).encode() + b"\n" for r in records)
+
+
+def test_an_external_runner_cannot_forge_lifecycle_events_and_is_capped(tmp_path, monkeypatch):
+    seen = _published(monkeypatch)
+    forged = [{"curated": True, "message": message} for message in ("Training completed. Results saved", "Training failed: x", "Training worker starting.")]
+    flood = [{"curated": True, "message": f"line {n}"} for n in range(200)]
+    _consume_external = lambda records, external: _consume_events(tmp_path, records, external)  # noqa: E731
+    _consume_external(forged + flood + [{"epochMetrics": {"epoch": 1, "precision": 0.5}, "percent": 40}], True)
+    assert len(seen) == training_handler.MAX_EXTERNAL_EVENTS_PER_POLL
+    assert {event for _, event, _ in seen} == {"worker.output"}
+
+
+def test_an_external_runner_percent_is_a_progress_event(tmp_path, monkeypatch):
+    seen = _published(monkeypatch)
+    _consume_events(tmp_path, [{"curated": True, "message": "Epoch 1/3", "percent": 33.0}], True)
+    assert seen == [("info", "training.progress", {"percent": 33.0})]
+
+
+def test_the_ultralytics_runner_keeps_its_lifecycle_events(tmp_path, monkeypatch):
+    seen = _published(monkeypatch)
+    _consume_events(tmp_path, [{"curated": True, "message": "Training worker starting."}], False)
+    assert [event for _, event, _ in seen] == ["training.started"]
+
+
+def test_a_stop_ends_the_event_loop_early(tmp_path):
+    log = tmp_path / "events.jsonl"
+    log.write_bytes(_lines({"epochMetrics": {"epoch": 1, "precision": 0.5}}))
+    ctx = _ctx()
+    ctx.cancel_event.set()
+    metrics: list[dict] = []
+    training_handler._consume_log(ctx, "train-x", log, None, {"offset": 0, "seq": 0}, metrics, 0.0, ("precision",), True)
+    assert metrics == []
+
+
+def _consume_events(tmp_path, records, external):
+    log = tmp_path / "events-x.jsonl"
+    log.write_bytes(_lines(*records))
+    training_handler._consume_log(_ctx(), "train-x", log, None, {"offset": 0, "seq": 0}, [], 0.0, ("precision",), external)

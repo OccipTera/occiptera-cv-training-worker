@@ -45,7 +45,7 @@ from cvf_core.domain.training_results import (
     downsample,
     parse_result_document,
 )
-from cvf_core.downloads import DownloadError, ensure_file
+from cvf_core.downloads import DownloadRefused, DownloadTransportError, ensure_file
 from cvf_core.worker.envconfig import child_env, env_str
 from cvf_core.worker.events import legacy_sink
 from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
@@ -63,6 +63,8 @@ JPEG_SIGNATURE = b"\xff\xd8\xff"
 LIVE_POINTS_BYTES = 15_000
 # Event lines read per poll, so a runner that floods its events file cannot starve the heartbeat.
 MAX_EVENT_LINES_PER_POLL = 5000
+# Events an external runner may publish per poll; the rest of its lines still count for progress and metrics.
+MAX_EXTERNAL_EVENTS_PER_POLL = 50
 DEFAULT_LAYOUT = "yolo-boxes"
 # Where a family whose base weights come from the catalogue keeps them when the connector gives no model folder.
 IMAGE_MODEL_DIR = "/opt"
@@ -150,15 +152,15 @@ def _run_training(ctx: RunContext) -> dict:
                 if ctx.cancelled:
                     legacy._terminate_worker(process)
                     raise Cancelled()
-                percent = _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids)
-                if stop_at is None and _read_result(result_file).get("status") == "completed":
+                percent = _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids, runner.external)
+                if stop_at is None and _completed(result_file, model_out):
                     stop_at = time.monotonic() + AFTER_RESULT_SECONDS
                 if stop_at is not None and time.monotonic() >= stop_at:
                     print(f"[training {run_id}] the training process stayed after its result and was stopped", flush=True)
                     _kill(process)
                     break
                 time.sleep(POLL_SECONDS)
-            _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids)
+            _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids, runner.external)
         finally:
             if process.poll() is None:
                 _kill(process)
@@ -212,7 +214,8 @@ def _stage_base_weights(request: dict, plan) -> str | None:
     """The local path of the model's base weights for a family whose weights the catalogue pins; None for the others.
 
     The file is fetched once into ``{FOUNDRY_MODEL_DIR or /opt}/weights``, checked against its pinned SHA-256, and
-    found there on the next run. A missing catalogue entry, a refused address or a wrong digest fails the run.
+    found there on the next run. A missing catalogue entry, a refused address or a wrong digest fails the run for good; a
+    failed fetch (network, server) is raised as a plain error so the run is retried.
     """
     if plan.weights != "catalog":
         return None
@@ -222,12 +225,16 @@ def _stage_base_weights(request: dict, plan) -> str | None:
     folder = Path(env_str("FOUNDRY_MODEL_DIR", IMAGE_MODEL_DIR)) / "weights"
     try:
         return ensure_file(str(folder / model.weights.file), model.weights.url, model.weights.sha256)
-    except DownloadError as exc:
+    except DownloadRefused as exc:
         print(f"[training {request.get('run_id')}] base weights: {exc}", flush=True)
         raise NonRetryable(WEIGHTS_UNAVAILABLE) from exc
+    except DownloadTransportError as exc:
+        # The fetch itself failed (network, server): not NonRetryable, so the run is tried again later.
+        print(f"[training {request.get('run_id')}] base weights: {exc}", flush=True)
+        raise RuntimeError("The base weights could not be downloaded.") from exc
 
 
-WEIGHTS_UNAVAILABLE = "The base weights for this model could not be fetched or did not match their checksum. Try again later."
+WEIGHTS_UNAVAILABLE = "The base weights for this model are not available or did not match their checksum."
 
 
 def _prepare_external_request(request: dict, plan, contract, staged, scratch_dir: Path, ctx: RunContext) -> dict:
@@ -481,31 +488,24 @@ def _publish_results(request: dict, run_id: str, out_dir: Path) -> list[str]:
 
     uploaded: list[str] = []
     try:
-        try:
-            listed = json.loads((out_dir / RESULTS_MANIFEST).read_text(encoding="utf-8")).get("documents", [])
-        except (OSError, ValueError, AttributeError):
-            return []
-        contract = load_training_contract()
-        # Core's parser decides which entries may be read at all (a listed type, a file inside the folder); the
-        # checks below add the ones this handler cares about (a plain file name, no link, a size cap).
-        accepted = {(entry.type, entry.file) for entry in parse_manifest(out_dir / RESULTS_MANIFEST, out_dir)}
         container = str(request.get("artifact_container") or request.get("data_container") or "")
-        if not container or not isinstance(listed, list):
+        if not container:
             return []
+        # Core reads the manifest (bounded, never through a link) and decides which entries may be used at all: a listed
+        # type, once, with a file inside the folder. The checks below add the ones this handler cares about.
+        entries = parse_manifest(out_dir / RESULTS_MANIFEST, out_dir)
+        root = out_dir.resolve()
+        links = {child.resolve() for child in out_dir.iterdir() if child.is_symlink()}
+        contract = load_training_contract()
         staging = StagingArea(legacy_blob_client(), load_worker_settings())
-        for entry in listed:
-            doc_type = entry.get("type") if isinstance(entry, dict) else None
-            name = entry.get("file") if isinstance(entry, dict) else None
+        for entry in entries:
+            doc_type = entry.type
+            path = entry.file
             try:
-                if not isinstance(doc_type, str) or not isinstance(name, str) or Path(name).name != name or doc_type in uploaded:
-                    raise ValueError("the manifest entry is not usable")
-                path = out_dir / name
-                if (doc_type, path.resolve()) not in accepted:
-                    raise ValueError("the manifest entry is refused")
-                if path.is_symlink():
-                    raise ValueError("the document is a symlink")
-                if path.stat().st_size > MAX_DOCUMENT_BYTES:
-                    raise ValueError("the document is too large")
+                if path.parent != root or path in links:
+                    raise ValueError("the document is not a plain file of the output folder")
+                if not path.is_file() or path.stat().st_size > MAX_DOCUMENT_BYTES:
+                    raise ValueError("the document is missing or too large")
                 document = parse_result_document(contract, doc_type, path.read_bytes())
                 if document is None:
                     raise ValueError("the document does not fit its type")
@@ -593,20 +593,41 @@ def _read_events(log_file: Path, state: dict) -> list[bytes]:
     return lines
 
 
-def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids) -> float:
+def _external_event(record: dict) -> tuple[str, str, dict] | None:
+    """What an external runner's line may publish: a progress tick or a plain log line, never a lifecycle event.
+
+    The Ultralytics runner's lines are mapped by their message (``training.started``, ``training.failed`` and so on);
+    for third-party code that would let any message pose as the worker's own lifecycle, so it gets two events only.
+    """
+    if not record.get("curated"):
+        return None
+    percent = record.get("percent")
+    if isinstance(percent, (int, float)):
+        return "info", "training.progress", {"percent": float(percent)}
+    if record.get("message"):
+        return "warning" if record.get("level") in ("warn", "warning", "error") else "info", "worker.output", {}
+    return None
+
+
+def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids, external: bool = False) -> float:
     """Forward new event lines to the live stream, collect each epoch's metrics, report progress.
 
     Every line goes through core's ``parse_event_line``: a line that is too long, not an object or not a finite
-    number is ignored, and an epoch point keeps only the family's metric ids.
+    number is ignored, and an epoch point keeps only the family's metric ids. For an external runner at most
+    ``MAX_EXTERNAL_EVENTS_PER_POLL`` events are published per poll and only progress and log events are mapped.
     """
+    published = 0
     for raw in _read_events(log_file, tail_state):
+        if ctx.cancelled:
+            break
         record = parse_event_line(raw, metric_ids)
         if record is None:
             continue
-        mapped = legacy._map_training_line(record)
-        if mapped is not None:
+        mapped = _external_event(record) if external else legacy._map_training_line(record)
+        if mapped is not None and not (external and published >= MAX_EXTERNAL_EVENTS_PER_POLL):
             level, event, metadata = mapped
             tail_state["seq"] += 1
+            published += 1
             legacy._publish_training_event(
                 run_id, level, event, str(record.get("message", "")), tenant_id=tenant_id, seq=tail_state["seq"], **metadata,
             )
@@ -621,11 +642,10 @@ def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent,
     return percent
 
 
-def _read_result(result_file: Path) -> dict:
-    try:
-        return json.loads(result_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+def _completed(result_file: Path, out_dir: Path) -> bool:
+    """Whether the runner has written a completed result (read through core: bounded, an object, never through a link)."""
+    parsed = parse_result(result_file, out_dir)
+    return parsed is not None and parsed.status == "completed"
 
 
 def _kill(process: subprocess.Popen) -> None:

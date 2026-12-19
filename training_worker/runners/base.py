@@ -56,7 +56,13 @@ class ModuleRunner:
 
 
 class ExternalRunner:
-    """A runner that is someone else's program. ``argv`` is fixed in code, never taken from a setting or a request."""
+    """A runner that is someone else's program. ``argv`` is fixed in code, never taken from a setting or a request.
+
+    The allow-listed environment isolates environment variables only: the program still runs as the worker's own
+    operating-system user and can read whatever that user can (files, the network, a managed identity's token
+    endpoint). A real third-party runner therefore needs a separate user or container boundary of its own; this
+    class does not provide one. It also has no wall-clock limit beyond the run's own cancel and lease.
+    """
 
     external = True
 
