@@ -92,9 +92,12 @@ def test_adapter_for_resolves_the_family():
 # A second, fictional family beside Ultralytics detection (core's tests/domain/training_contract_two_families.yaml).
 _TWO_FAMILIES_CONTRACT = """
 version: 1
+tasks:
+  - {id: detect, label: Detection, help: Finds objects.}
+  - {id: classify, label: Classification, help: Names what is in a frame.}
 families:
-  - {id: ultralytics.detect, label: Detection, help: Finds objects.}
-  - {id: example.classify, label: Classification, help: Names what is in a frame.}
+  - {id: ultralytics.detect, label: Detection, help: Finds objects., task: detect, layout: yolo-boxes, runner: ultralytics, weights: framework}
+  - {id: example.classify, label: Classification, help: Names what is in a frame., task: classify, layout: yolo-boxes, runner: ultralytics, weights: framework}
 parameters:
   - {id: epochs, label: Epochs, help: How long., type: int, min: 1, max: 100, step: 1, default: 10,
      families: [ultralytics.detect, example.classify]}
