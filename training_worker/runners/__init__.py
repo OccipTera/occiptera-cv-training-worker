@@ -13,7 +13,7 @@ from cvf_core.domain.training_contract import TrainingContract
 from training_worker import training_service as legacy
 from training_worker.runners.base import ExternalRunner, ModuleRunner, Runner
 
-__all__ = ["ExternalRunner", "FamilyPlan", "ModuleRunner", "RUNNERS", "Runner", "UnsupportedFamily", "resolve_family", "runner_for"]
+__all__ = ["ExternalRunner", "FamilyPlan", "ModuleRunner", "RUNNERS", "Runner", "UnsupportedFamilyError", "resolve_family", "runner_for"]
 
 # The registry: one entry per runner id the contract may name. A new external runner is one entry here.
 RUNNERS: dict[str, Runner] = {
@@ -21,7 +21,7 @@ RUNNERS: dict[str, Runner] = {
 }
 
 
-class UnsupportedFamily(ValueError):
+class UnsupportedFamilyError(ValueError):
     """The contract does not list the family, or this worker has no runner for it."""
 
 
@@ -37,13 +37,13 @@ class FamilyPlan:
 
 
 def resolve_family(contract: TrainingContract, family_id: str) -> FamilyPlan:
-    """The plan for ``family_id``; raises :class:`UnsupportedFamily` when the contract or the registry lacks it."""
+    """The plan for ``family_id``; raises :class:`UnsupportedFamilyError` when the contract or the registry lacks it."""
     family = contract.family(family_id)
     if family is None:
-        raise UnsupportedFamily(f"unknown training family '{family_id}'")
+        raise UnsupportedFamilyError(f"unknown training family '{family_id}'")
     runner = RUNNERS.get(family.runner)
     if runner is None:
-        raise UnsupportedFamily(f"no runner '{family.runner}' for training family '{family_id}'")
+        raise UnsupportedFamilyError(f"no runner '{family.runner}' for training family '{family_id}'")
     return FamilyPlan(family.id, family.task, family.layout, family.weights, runner)
 
 

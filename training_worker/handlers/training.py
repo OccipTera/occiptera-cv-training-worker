@@ -20,6 +20,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from cvf_core.domain.catalog import load_catalog
 from cvf_core.domain.runner_protocol import (
     MAX_EVENT_LINE_BYTES,
     external_request,
@@ -27,14 +28,13 @@ from cvf_core.domain.runner_protocol import (
     parse_manifest,
     parse_result,
 )
-from cvf_core.domain.catalog import load_catalog
-from cvf_core.domain.training_errors import classify_training_error
 from cvf_core.domain.training_contract import (
     DEFAULT_FAMILY,
     load_training_contract,
     resolve_parameters,
     validate_parameters,
 )
+from cvf_core.domain.training_errors import classify_training_error
 from cvf_core.domain.training_results import (
     LEGACY_BOX_LOSS,
     LIVE_POINTS,
@@ -51,7 +51,7 @@ from cvf_core.worker.events import legacy_sink
 from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
 from training_worker import predictions
 from training_worker import training_service as legacy
-from training_worker.runners import UnsupportedFamily, resolve_family
+from training_worker.runners import UnsupportedFamilyError, resolve_family
 
 KILL_GRACE_SECONDS = 15
 POLL_SECONDS = 1.0
@@ -87,7 +87,7 @@ def _run_training(ctx: RunContext) -> dict:
     contract = load_training_contract()
     try:
         plan = resolve_family(contract, str(request.get("family") or DEFAULT_FAMILY))
-    except UnsupportedFamily as exc:
+    except UnsupportedFamilyError as exc:
         print(f"[training {run_id}] {exc}", flush=True)
         raise NonRetryable(UNSUPPORTED_FAMILY) from exc
     runner = plan.runner
@@ -313,7 +313,8 @@ def stage_training_view(request: dict, scratch_dir: Path, ctx: RunContext, layou
             raise NonRetryable(NEEDS_VERSION)
         return _prepare_from_draft(request, scratch_dir, ctx, settings)
     needs = layout_needs(layout)
-    if "masks" in needs and not request.get("dataset_masks"):
+    # The workload grant opens masks/ only when the request holds dataset_masks as text; ask for the same here.
+    if "masks" in needs and not isinstance(request.get("dataset_masks"), str):
         raise NonRetryable(NO_MASKS)
     container = request.get("version_container") or settings.blob.dataset_version_container
     version_dir = scratch_dir / "version"
