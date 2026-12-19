@@ -53,6 +53,7 @@ RUN --mount=type=cache,target=/root/.cache/pip pip install -r /tmp/requirements_
 WORKDIR /opt
 RUN mkdir -p /opt/ultralytics-config /opt/weights \
     && python -c "from ultralytics import YOLO; [YOLO(f'{m}{suffix}.pt', task='obb' if suffix else 'detect') for m in ('yolov8n','yolov8s','yolov8m','yolo26n','yolo26s','yolo26m') for suffix in ('', '-obb')]" \
+    && python -c "from ultralytics import YOLO; [YOLO(f'yolo26{s}-seg.pt', task='segment') for s in 'nsm']" \
     && python -c "from ultralytics.utils.checks import check_font; check_font('Arial.ttf')" \
     && mv /opt/*.pt /opt/weights/
 
