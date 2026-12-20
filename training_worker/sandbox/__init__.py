@@ -1,0 +1,254 @@
+"""An OS sandbox for external training runners (#298).
+
+``available()`` says whether this machine can confine a runner; ``start()`` starts one inside the sandbox and returns a
+:class:`SandboxedProcess`. There is no unsandboxed fallback in this package: a caller that gets ``available()`` false must
+not start the runner, and a process whose launcher did not report ``applied`` must be stopped (the handler does both).
+
+On Linux the runner is started through ``launch.py``, which applies resource limits, ``no_new_privs``, Landlock and a seccomp
+filter (``linux.py``) and then executes the runner. Windows has no launcher yet, so ``available()`` is false there.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+__all__ = [
+    "SandboxPolicy", "SandboxReport", "SandboxStatus", "SandboxUnavailableError", "SandboxedProcess", "available", "runner_policy", "start",
+]
+
+LAUNCHER_SCRIPT = Path(__file__).with_name("launch.py")
+APPLIED_SECONDS = 10.0
+REFUSED_EXIT = 97
+MAX_POLICY_BYTES = 60_000  # one pipe buffer: the launcher reads it after the worker has closed its end
+
+SYSTEM_READ_EXEC = ("/usr", "/lib", "/lib64", "/bin", "/sbin")
+SYSTEM_READ = (
+    "/proc", "/sys", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/etc/passwd", "/etc/group",
+    "/etc/nsswitch.conf",
+)
+SYSTEM_READ_WRITE = ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/shm")
+
+
+class SandboxUnavailableError(RuntimeError):
+    """This machine cannot sandbox a runner."""
+
+
+@dataclass(frozen=True)
+class SandboxPolicy:
+    """What a runner may touch. Anything not listed is denied. Folders are granted with everything beneath them."""
+
+    read_exec: tuple[str, ...] = ()
+    read: tuple[str, ...] = ()
+    read_write: tuple[str, ...] = ()
+    devices: tuple[str, ...] = ()  # read, write and device ioctls (the GPU)
+
+
+@dataclass(frozen=True)
+class SandboxStatus:
+    available: bool
+    platform: str
+    mode: str  # "landlock+seccomp" or "none"
+    abi: int | None = None
+    reason: str | None = None
+
+    def line(self) -> str:
+        if self.available:
+            return f"sandbox available platform={self.platform} mode={self.mode} abi={self.abi}"
+        return f"sandbox unavailable platform={self.platform} reason={self.reason}"
+
+
+@dataclass(frozen=True)
+class SandboxReport:
+    """What the launcher said: ``applied`` with its Landlock ABI and network layers, or ``refused`` with a reason."""
+
+    applied: bool
+    abi: int | None = None
+    net: str | None = None
+    reason: str | None = None
+
+
+def available() -> SandboxStatus:
+    """Whether a runner can be confined on this machine. Applies nothing to this process."""
+    if not sys.platform.startswith("linux"):
+        return SandboxStatus(False, sys.platform, "none", reason="there is no launcher for this platform yet")
+    from training_worker.sandbox import linux
+
+    reason = linux.unavailable_reason()
+    if reason:
+        return SandboxStatus(False, "linux", "none", reason=reason)
+    return SandboxStatus(True, "linux", "landlock+seccomp", abi=linux.landlock_abi())
+
+
+def runner_policy(
+    data_dir: Path, runner_dir: Path, base_weights: str | None = None, read_paths: Sequence[str | Path] = ()
+) -> SandboxPolicy:
+    """The Linux allow-list of decision 7 for one run: its data (read), its runner folder (read, write), system libraries."""
+    # ``pyvenv.cfg``: a Python started from a virtual environment (the image's /opt/venv) reads it first and aborts when it cannot.
+    read = [*SYSTEM_READ, str(Path(sys.prefix) / "pyvenv.cfg"), str(data_dir)]
+    if base_weights:
+        read.append(str(base_weights))
+    return SandboxPolicy(
+        read_exec=(*SYSTEM_READ_EXEC, sys.base_prefix, *(str(path) for path in read_paths)),
+        read=tuple(read),
+        read_write=(str(runner_dir), *SYSTEM_READ_WRITE),
+        devices=tuple(sorted(glob.glob("/dev/nvidia*"))),
+    )
+
+
+class SandboxedProcess:
+    """A runner started through the launcher. Has the parts of ``subprocess.Popen`` the handler uses, plus ``stop()``."""
+
+    def __init__(self, process: subprocess.Popen, status_fd: int) -> None:
+        self._process = process
+        self._status_fd = status_fd
+
+    @property
+    def pid(self) -> int:
+        return self._process.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self._process.returncode
+
+    def poll(self) -> int | None:
+        return self._process.poll()
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self._process.wait(timeout)
+
+    def wait_applied(self, timeout: float = APPLIED_SECONDS) -> SandboxReport:
+        """Read the launcher's one status line. Anything but a clear ``applied`` is a refusal (silence, a crash, garbage)."""
+        if self._status_fd < 0:
+            return SandboxReport(False, reason="the status was already read")
+        deadline = time.monotonic() + timeout
+        data = b""
+        try:
+            while b"\n" not in data:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return SandboxReport(False, reason="the launcher did not answer in time")
+                ready, _, _ = select.select([self._status_fd], [], [], remaining)
+                if not ready:
+                    continue
+                chunk = os.read(self._status_fd, 4096)
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > 4096:
+                    return SandboxReport(False, reason="the launcher's answer was too long")
+        finally:
+            os.close(self._status_fd)
+            self._status_fd = -1
+        try:
+            message = json.loads(data.split(b"\n", 1)[0])
+            if message.get("sandbox") == "applied":
+                return SandboxReport(True, abi=int(message["abi"]), net=str(message["net"]))
+            return SandboxReport(False, reason=str(message.get("reason") or "refused"))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return SandboxReport(False, reason="the launcher exited without reporting")
+
+    def stop(self) -> None:
+        """Kill the runner and everything it started, then reap it. Safe to call twice."""
+        pids = _descendants(self.pid) if self.poll() is None else []
+        try:
+            os.killpg(self.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            self._process.wait(15)
+        except subprocess.TimeoutExpired:
+            pass
+        if self._status_fd >= 0:
+            os.close(self._status_fd)
+            self._status_fd = -1
+
+
+def _descendants(root: int) -> list[int]:
+    """Every live descendant of ``root`` (a runner that left its process group is still found through its parent)."""
+    children: dict[int, list[int]] = {}
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            stat = Path(f"/proc/{name}/stat").read_text(encoding="utf-8")
+            parent = int(stat[stat.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(parent, []).append(int(name))
+    found, queue = [], [root]
+    while queue:
+        for child in children.get(queue.pop(), ()):
+            found.append(child)
+            queue.append(child)
+    return found
+
+
+def launcher_command(policy_fd: int, status_fd: int) -> list[str]:
+    from cvf_core.worker.children import child_command
+
+    return child_command("training_worker.sandbox.launch", LAUNCHER_SCRIPT, "--policy-fd", str(policy_fd), "--status-fd", str(status_fd))
+
+
+def start(
+    policy: SandboxPolicy,
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    cwd: str | Path,
+    launcher_env: Mapping[str, str] | None = None,
+) -> SandboxedProcess:
+    """Start ``argv`` inside the sandbox. The caller must still check ``wait_applied()`` and ``stop()`` on anything but applied.
+
+    ``env`` is the runner's environment; ``launcher_env`` is what the launcher itself starts with (it is our own code and is
+    replaced by the runner at the ``execve``). Raises :class:`SandboxUnavailableError` where there is no launcher.
+    """
+    if not sys.platform.startswith("linux"):
+        raise SandboxUnavailableError("there is no launcher for this platform yet")
+    message = json.dumps({
+        "policy": {"read_exec": policy.read_exec, "read": policy.read, "read_write": policy.read_write, "devices": policy.devices},
+        "argv": list(argv),
+        "env": dict(env),
+    }).encode("utf-8")
+    if len(message) > MAX_POLICY_BYTES:
+        raise SandboxUnavailableError("the sandbox policy is too large")
+    policy_read, policy_write = os.pipe()
+    status_read, status_write = os.pipe()
+    try:
+        os.write(policy_write, message)
+        os.close(policy_write)
+        process = subprocess.Popen(
+            launcher_command(policy_read, status_write),
+            env=dict(os.environ if launcher_env is None else launcher_env),
+            cwd=str(cwd),
+            pass_fds=(policy_read, status_write),
+            start_new_session=True,
+        )
+    except BaseException:
+        os.close(status_read)
+        try:
+            os.close(policy_write)
+        except OSError:
+            pass  # already closed after the write
+        raise
+    finally:
+        os.close(policy_read)
+        os.close(status_write)
+    return SandboxedProcess(process, status_read)

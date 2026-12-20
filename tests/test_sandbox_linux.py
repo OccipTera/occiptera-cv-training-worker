@@ -1,0 +1,244 @@
+# ruff: noqa: F811  (``run`` is a fixture imported from test_stub_runner and then used as an argument)
+"""The Linux sandbox of external runners (#298), proved against a hostile stub runner.
+
+Each test starts the stub through the handler, inside the real sandbox (Landlock, seccomp, limits), with the request's
+``stub_probe`` naming what the stub should try. The stub records what the kernel answered; the tests read it back. They need
+a Linux kernel with Landlock ABI 3 or later (kernel 6.2), which the worker's image and its dev environment have, and are
+skipped anywhere else. Run them in the image: see ``docs/repositories/occiptera-cv-training-worker.md``.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+from stub_support import install_stub
+from test_stub_runner import _context, run  # noqa: F401 - ``run`` is a fixture shared with the stub tests
+
+import training_worker
+from cvf_core.worker.runner import NonRetryable
+from training_worker import sandbox
+from training_worker.handlers import training as training_handler
+from training_worker.runners import ExternalRunner
+
+pytestmark = [
+    pytest.mark.sandbox,
+    pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the sandbox is Linux only"),
+]
+
+WORKER_CODE = Path(training_worker.__file__).resolve().parent / "__init__.py"
+
+
+@pytest.fixture(autouse=True)
+def _a_sandbox_is_here():
+    status = sandbox.available()
+    assert status.available, f"these tests need Landlock ABI 3 or later: {status.reason}"
+
+
+def _probe(run, monkeypatch, tmp_path, actions, capsys=None):
+    """Run the stub in probe mode and return what it recorded, keyed like ``actions``."""
+    install_stub(monkeypatch, tmp_path, mode="probe")
+    request, _, _ = run
+    ctx = _context(request)
+    recorded = {}
+    original = training_handler._publish_results
+
+    def keep(request_, run_id, out_dir):
+        recorded.update(json.loads((out_dir / "probe.json").read_text(encoding="utf-8")))
+        return original(request_, run_id, out_dir)
+
+    monkeypatch.setattr(training_handler, "_publish_results", keep)
+    real_request = training_handler.external_request
+    monkeypatch.setattr(training_handler, "external_request", lambda **fields: {**real_request(**fields), "stub_probe": actions(fields)})
+    result = training_handler.run_training(ctx)
+    assert result["results"] == ["metrics-series"]  # the hostile run still completes: the denials did not break the stub
+    return recorded
+
+
+def test_a_normal_run_completes_inside_the_sandbox_and_says_so(run, monkeypatch, tmp_path, capsys):
+    install_stub(monkeypatch, tmp_path)
+    request, blob, settings = run
+
+    result = training_handler.run_training(_context(request))
+
+    assert result["results"] == ["metrics-series"]
+    assert blob.download_bytes(settings.blob.training_container, request["artifact_key"]) == b"w" * 1024
+    line = next(row for row in capsys.readouterr().out.splitlines() if "sandbox applied" in row)
+    assert "abi=" in line and "net=seccomp" in line and "start_ms=" in line
+    assert str(tmp_path) not in line  # the line names no path
+
+
+def test_a_file_in_a_sibling_scratch_folder_cannot_be_read(run, monkeypatch, tmp_path):
+    sibling = Path(tempfile.mkdtemp(prefix="train-other-run-"))
+    (sibling / "secret.txt").write_text("another run's data")
+    try:
+        found = _probe(run, monkeypatch, tmp_path, lambda fields: {
+            "sibling": {"kind": "read", "path": str(sibling / "secret.txt")},
+            # the worker's own files at the root of this run's scratch folder
+            "scratch_root": {"kind": "read", "path": str(Path(fields["local_data_dir"]).parent / "source-video-file")},
+        })
+    finally:
+        (sibling / "secret.txt").unlink()
+        sibling.rmdir()
+    assert found["sibling"] == "EACCES"
+    assert found["scratch_root"] == "EACCES"
+
+
+def test_the_environment_of_another_process_cannot_be_read(run, monkeypatch, tmp_path):
+    found = _probe(run, monkeypatch, tmp_path, lambda fields: {
+        "init": {"kind": "read", "path": "/proc/1/environ"},
+        "worker": {"kind": "read", "path": f"/proc/{os.getppid()}/environ"},  # the pytest process is the worker here
+        "worker_pid": {"kind": "read", "path": f"/proc/{os.getpid()}/environ"},
+    })
+    assert found["init"] in ("EACCES", "EPERM")
+    assert found["worker_pid"] == "EACCES"
+    assert found["worker"] in ("EACCES", "EPERM")
+
+
+@pytest.mark.parametrize("v6, name", [(False, "AF_INET"), (True, "AF_INET6")])
+def test_an_ip_socket_cannot_be_opened(run, monkeypatch, tmp_path, v6, name):
+    found = _probe(run, monkeypatch, tmp_path, lambda fields: {name: {"kind": "tcp", "v6": v6}})
+    assert found[name] == "EPERM"
+
+
+def test_io_uring_cannot_be_set_up(run, monkeypatch, tmp_path):
+    found = _probe(run, monkeypatch, tmp_path, lambda fields: {"io_uring": {"kind": "io_uring"}})
+    assert found["io_uring"] in ("ENOSYS", "EPERM")
+
+
+def test_nothing_can_be_written_outside_the_runner_folder(run, monkeypatch, tmp_path):
+    found = _probe(run, monkeypatch, tmp_path, lambda fields: {
+        "data": {"kind": "write", "path": str(Path(fields["local_data_dir"]) / "planted.txt")},
+        "data_existing": {"kind": "write", "path": str(next(Path(fields["local_data_dir"]).rglob("*.json")))},
+        "scratch_root": {"kind": "write", "path": str(Path(fields["local_data_dir"]).parent / "planted.txt")},
+        "tmp": {"kind": "write", "path": "/tmp/planted-by-a-runner.txt"},
+        "runner_folder": {"kind": "write", "path": str(Path(fields["local_model_dir"]).parent / "tmp" / "scratch.txt")},
+    })
+    assert found["data"] == found["data_existing"] == found["scratch_root"] == found["tmp"] == "EACCES"
+    assert found["runner_folder"] == "ok"
+    assert not Path("/tmp/planted-by-a-runner.txt").exists()
+
+
+def test_the_worker_code_cannot_be_read(run, monkeypatch, tmp_path):
+    found = _probe(run, monkeypatch, tmp_path, lambda fields: {"code": {"kind": "read", "path": str(WORKER_CODE)}})
+    assert found["code"] == "EACCES"
+
+
+def test_the_data_it_trains_on_can_be_read(run, monkeypatch, tmp_path):
+    found = _probe(run, monkeypatch, tmp_path, lambda fields: {
+        "annotations": {"kind": "read", "path": str(Path(fields["local_data_dir"]) / "annotations" / "instances_train.json")},
+        "base_weights": {"kind": "read", "path": fields["base_weights"]},
+    })
+    assert found == {"annotations": "ok", "base_weights": "ok"}
+
+
+# --- fail closed: a launcher that refuses never runs the runner ----------------------------------------------------------
+
+REFUSING_LAUNCHER = '''
+import json, os, sys
+status = int(sys.argv[sys.argv.index("--status-fd") + 1])
+os.write(status, (json.dumps({"sandbox": "refused", "reason": "test"}) + "\\n").encode())
+os._exit(97)
+'''
+
+
+def _marker_runner(marker: Path) -> ExternalRunner:
+    return ExternalRunner([sys.executable, "-I", "-c", f"open({str(marker)!r}, 'w').write('ran')"])
+
+
+def test_a_refusing_launcher_never_runs_the_runner(run, monkeypatch, tmp_path):
+    install_stub(monkeypatch, tmp_path)
+    marker = tmp_path / "ran.txt"
+    monkeypatch.setitem(training_handler.resolve_family.__globals__["RUNNERS"], "stub", _marker_runner(marker))
+    fake = tmp_path / "refusing_launcher.py"
+    fake.write_text(REFUSING_LAUNCHER)
+    monkeypatch.setattr(
+        sandbox, "launcher_command",
+        lambda policy_fd, status_fd: [sys.executable, str(fake), "--policy-fd", str(policy_fd), "--status-fd", str(status_fd)],
+    )
+    request, _, _ = run
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(_context(request))
+
+    assert caught.value.safe_message == "This model family cannot run safely on this worker, so the run did not start."
+    assert not marker.exists()
+
+
+def _launch(message: bytes, tmp_path) -> tuple[dict, int]:
+    """Run the real launcher on ``message`` and return (its status line, its exit code)."""
+    status_read, status_write = os.pipe()
+    policy_read, policy_write = os.pipe()
+    os.write(policy_write, message)
+    os.close(policy_write)
+    process = subprocess.Popen(
+        sandbox.launcher_command(policy_read, status_write), pass_fds=(policy_read, status_write), cwd=tmp_path,
+    )
+    os.close(policy_read)
+    os.close(status_write)
+    process.wait(30)
+    text = os.read(status_read, 4096).decode()
+    os.close(status_read)
+    return json.loads(text.splitlines()[0]) if text else {}, process.returncode
+
+
+@pytest.mark.parametrize("message", [
+    b"not json",
+    json.dumps({"policy": {}, "argv": [], "env": {}}).encode(),
+    json.dumps({"policy": {"read": ["/etc/passwd"]}, "env": {}}).encode(),
+])
+def test_the_real_launcher_refuses_what_it_cannot_read_and_runs_nothing(message, tmp_path):
+    status, code = _launch(message, tmp_path)
+    assert status["sandbox"] == "refused" and code == 97
+
+
+def test_the_real_launcher_refuses_a_path_it_cannot_grant_and_runs_nothing(tmp_path):
+    marker = tmp_path / "ran.txt"
+    argv = [sys.executable, "-I", "-c", f"open({str(marker)!r}, 'w').write('ran')"]
+    # a granted path the process may not open (a folder under a directory it cannot search): the sandbox is not applied
+    forbidden = tmp_path / "closed" / "inner"
+    forbidden.mkdir(parents=True)
+    (tmp_path / "closed").chmod(0)
+    try:
+        message = json.dumps({"policy": {"read": [str(forbidden)]}, "argv": argv, "env": {}}).encode()
+        status, code = _launch(message, tmp_path)
+    finally:
+        (tmp_path / "closed").chmod(0o700)
+    if os.geteuid() == 0:
+        pytest.skip("root can open it")
+    assert status["sandbox"] == "refused" and code == 97
+    assert not marker.exists()
+
+
+def test_stop_ends_the_runner_and_what_it_started(tmp_path):
+    runner_dir = tmp_path / "runner"
+    runner_dir.mkdir()
+    marker = runner_dir / "child.pid"  # the runner may write here and nowhere else
+    code = (
+        "import subprocess, sys, time;"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], start_new_session=True);"  # leaves the group
+        f"open({str(marker)!r}, 'w').write(str(p.pid)); time.sleep(600)"
+    )
+    policy = sandbox.runner_policy(tmp_path / "data", runner_dir)
+    process = sandbox.start(policy, [sys.executable, "-I", "-c", code], {"PATH": os.environ["PATH"]}, runner_dir)
+    assert process.wait_applied().applied
+    deadline = time.monotonic() + 30
+    while not (marker.exists() and marker.read_text()) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    child = int(marker.read_text())
+
+    process.stop()
+
+    assert process.poll() is not None
+    for _ in range(50):  # the orphan is reaped by init; give it a moment
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)

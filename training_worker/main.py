@@ -12,7 +12,11 @@ DEFAULT_QUEUES = "jobs-training"
 
 
 def load_handlers() -> dict:
+    from training_worker import sandbox
     from training_worker.handlers.training import run_training
+
+    # One line at start-up: can this worker confine an external runner (a run of one fails closed when it cannot).
+    print(f"[training worker] {sandbox.available().line()}", flush=True)
     return {
         JobKind.TRAINING_RUN: run_training,
     }

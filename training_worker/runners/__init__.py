@@ -34,6 +34,7 @@ class FamilyPlan:
     layout: str
     weights: str
     runner: Runner
+    max_run_seconds: int | None = None  # the family's own limit from the contract; None means the worker's default
 
 
 def resolve_family(contract: TrainingContract, family_id: str) -> FamilyPlan:
@@ -44,7 +45,9 @@ def resolve_family(contract: TrainingContract, family_id: str) -> FamilyPlan:
     runner = RUNNERS.get(family.runner)
     if runner is None:
         raise UnsupportedFamilyError(f"no runner '{family.runner}' for training family '{family_id}'")
-    return FamilyPlan(family.id, family.task, family.layout, family.weights, runner)
+    minutes = getattr(family, "max_run_minutes", None)  # optional contract field (core #308); absent in older contracts
+    seconds = int(minutes) * 60 if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0 else None
+    return FamilyPlan(family.id, family.task, family.layout, family.weights, runner, seconds)
 
 
 def runner_for(family_id: str, contract: TrainingContract | None = None) -> Runner:

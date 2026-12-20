@@ -7,6 +7,8 @@ with a pinned digest, served by a fake opener (nothing touches the network).
 
 import hashlib
 import io
+import shutil
+import subprocess
 import sys
 from functools import partial
 from pathlib import Path
@@ -17,7 +19,7 @@ from cvf_core.domain.catalog import CATALOG_PATH, parse_catalog
 from cvf_core.domain.runner_protocol import external_request as core_external_request
 from cvf_core.domain.training_contract import TRAINING_CONTRACT_PATH, parse_training_contract
 from cvf_core.downloads import ensure_file as core_ensure_file
-from training_worker import runners
+from training_worker import runners, sandbox
 from training_worker.handlers import training as training_handler
 from training_worker.runners import ExternalRunner
 
@@ -71,6 +73,34 @@ class FakeOpener:
         return io.BytesIO(self.content)
 
 
+class _PlainProcess:
+    """Where there is no sandbox (Windows), a test runs the stub unconfined through the same interface: tests only."""
+
+    def __init__(self, process: subprocess.Popen) -> None:
+        self._process = process
+        self.pid = process.pid
+
+    returncode = property(lambda self: self._process.returncode)
+
+    def poll(self):
+        return self._process.poll()
+
+    def wait(self, timeout=None):
+        return self._process.wait(timeout)
+
+    def wait_applied(self, timeout=10.0):
+        return sandbox.SandboxReport(True, abi=0, net="none")
+
+    def stop(self):
+        if self._process.poll() is None:
+            self._process.kill()
+        self._process.wait()
+
+
+def _plain_start(policy, argv, env, cwd, launcher_env=None):
+    return _PlainProcess(subprocess.Popen(list(argv), env=dict(env), cwd=str(cwd)))
+
+
 def install_stub(monkeypatch, tmp_path, *, mode: str = "normal", sha256: str | None = None, content: bytes = WEIGHTS_BYTES):
     """Register the stub family and runner in the handler; returns the opener that serves the weights."""
     contract = stub_contract()
@@ -79,7 +109,18 @@ def install_stub(monkeypatch, tmp_path, *, mode: str = "normal", sha256: str | N
     monkeypatch.setattr(training_handler, "load_training_contract", lambda: contract)
     monkeypatch.setattr(training_handler, "load_catalog", lambda: catalog)
     monkeypatch.setattr(training_handler, "ensure_file", partial(core_ensure_file, opener=opener))
-    monkeypatch.setitem(runners.RUNNERS, "stub", ExternalRunner([sys.executable, "-I", str(STUB_PATH)]))
+    # The stub runs from a copy in the test's own folder: the sandbox grants that folder, and a repository mounted from
+    # another filesystem (a 9p share under Docker Desktop) does not take Landlock rules on its subfolders.
+    code_dir = tmp_path / "stub-code"
+    code_dir.mkdir(exist_ok=True)
+    shutil.copy2(STUB_PATH, code_dir / STUB_PATH.name)
+    monkeypatch.setitem(
+        runners.RUNNERS, "stub", ExternalRunner([sys.executable, "-I", str(code_dir / STUB_PATH.name)], read_paths=[code_dir])
+    )
+    if not sys.platform.startswith("linux"):
+        status = sandbox.SandboxStatus(True, sys.platform, "test-only passthrough")
+        monkeypatch.setattr(sandbox, "available", lambda: status)
+        monkeypatch.setattr(sandbox, "start", _plain_start)
     monkeypatch.setattr(
         training_handler, "external_request", lambda **fields: {**core_external_request(**fields), "stub_mode": mode}
     )

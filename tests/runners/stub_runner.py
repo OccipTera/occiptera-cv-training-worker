@@ -4,6 +4,8 @@ Run as ``python -I stub_runner.py <request.json> <result.json> <events.jsonl>`` 
 the COCO layout the handler staged, writes three epochs of events, a metrics-series document, the documents
 manifest, a 1 KB weights file and the result. The request field ``stub_mode`` (a test adds it) picks a failure:
 ``crash``, ``hang``, ``weights-outside``, ``oversize-line``; ``dump-env`` writes its environment to ``env.json``.
+``probe`` is the hostile mode: it tries each action in the request's ``stub_probe`` (see ``run_probe``), records what the
+operating system answered in ``probe.json`` beside the weights, and then finishes as a normal run.
 """
 
 import glob
@@ -11,6 +13,45 @@ import json
 import os
 import sys
 import time
+
+
+def _errno_name(exc):
+    import errno
+
+    return errno.errorcode.get(exc.errno, str(exc.errno)) if exc.errno else type(exc).__name__
+
+
+def run_probe(spec, out_dir):
+    """Try each action of ``spec`` ({name: {"kind": ..., ...}}) and write {name: "ok" | an errno name} to probe.json."""
+    import ctypes
+    import socket
+
+    results = {}
+    for name, action in spec.items():
+        kind = action["kind"]
+        try:
+            if kind == "read":
+                with open(action["path"], "rb") as handle:
+                    handle.read(1)
+            elif kind == "write":
+                with open(action["path"], "wb") as handle:
+                    handle.write(b"x")
+            elif kind == "tcp":
+                family = socket.AF_INET6 if action.get("v6") else socket.AF_INET
+                with socket.socket(family, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(1)
+                    sock.connect(("::1" if action.get("v6") else "127.0.0.1", 9))
+            elif kind == "io_uring":
+                libc = ctypes.CDLL(None, use_errno=True)
+                if libc.syscall(425, 4, ctypes.create_string_buffer(120)) < 0:
+                    raise OSError(ctypes.get_errno(), "io_uring_setup")
+            else:
+                raise ValueError(kind)
+            results[name] = "ok"
+        except OSError as exc:
+            results[name] = _errno_name(exc)
+    with open(os.path.join(out_dir, "probe.json"), "w", encoding="utf-8") as stream:
+        json.dump(results, stream)
 
 
 def main() -> int:
@@ -35,6 +76,8 @@ def main() -> int:
     if mode == "dump-env":
         with open(os.path.join(out_dir, "env.json"), "w", encoding="utf-8") as stream:
             json.dump(dict(os.environ), stream)
+    if mode == "probe":
+        run_probe(request["stub_probe"], out_dir)
     if mode == "crash":
         sys.stderr.write("stub runner crashed\n")
         return 3

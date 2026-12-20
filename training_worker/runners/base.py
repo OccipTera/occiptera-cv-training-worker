@@ -11,7 +11,7 @@ protocol v1, ``cvf_core.domain.runner_protocol``). Two kinds exist:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Protocol
 
@@ -58,18 +58,21 @@ class ModuleRunner:
 class ExternalRunner:
     """A runner that is someone else's program. ``argv`` is fixed in code, never taken from a setting or a request.
 
-    The allow-listed environment isolates environment variables only: the program still runs as the worker's own
-    operating-system user and can read whatever that user can (files, the network, a managed identity's token
-    endpoint). A real third-party runner therefore needs a separate user or container boundary of its own; this
-    class does not provide one. It also has no wall-clock limit beyond the run's own cancel and lease.
+    The allow-listed environment hides variables only. The boundary is the OS sandbox the handler starts it in
+    (``training_worker.sandbox``: Landlock, seccomp and limits on Linux): it reads the run's data and its libraries,
+    writes only its own run folder, and has no IP networking. The handler refuses to start it where no sandbox
+    can be applied. ``read_paths`` names the folders its own code and libraries live in. It runs for at most the
+    family's ``max_run_minutes`` or the worker's default maximum.
     """
 
     external = True
 
-    def __init__(self, argv: list[str]) -> None:
+    def __init__(self, argv: list[str], read_paths: Sequence[str | Path] = ()) -> None:
         if not argv or any(not isinstance(part, str) or not part for part in argv):
             raise ValueError("an external runner needs a command")
         self.argv = list(argv)
+        # The folders the runner's own code and libraries live in: the sandbox lets it read and execute them, nothing else.
+        self.read_paths = tuple(str(path) for path in read_paths)
 
     def command(self, request_file: Path, result_file: Path, events_file: Path) -> list[str]:
         return [*self.argv, str(request_file), str(result_file), str(events_file)]
