@@ -58,6 +58,8 @@ POLL_SECONDS = 1.0
 RESULTS_MANIFEST = "results.json"
 # How long the training process may stay once it has written a completed result (it still draws the sample predictions).
 AFTER_RESULT_SECONDS = 180
+# The most time an external runner may take before the run is stopped and failed as non-retryable.
+MAX_EXTERNAL_RUN_SECONDS = 12 * 3600
 JPEG_SIGNATURE = b"\xff\xd8\xff"
 # The part of the API's 24,000-byte heartbeat limit the live metric points may use.
 LIVE_POINTS_BYTES = 15_000
@@ -138,6 +140,7 @@ def _run_training(ctx: RunContext) -> dict:
         options: dict = {"start_new_session": os.name != "nt"}
         if runner.external:
             options["cwd"] = str(scratch_dir)
+        deadline = time.monotonic() + MAX_EXTERNAL_RUN_SECONDS if runner.external else None
         process = subprocess.Popen(
             runner.command(request_file, result_file, log_file),
             env=runner.environment(child_env()),
@@ -152,6 +155,10 @@ def _run_training(ctx: RunContext) -> dict:
                 if ctx.cancelled:
                     legacy._terminate_worker(process)
                     raise Cancelled()
+                if deadline is not None and time.monotonic() >= deadline:
+                    print(f"[training {run_id}] the training run exceeded the maximum duration and was stopped", flush=True)
+                    _kill(process)
+                    raise NonRetryable("The training run took longer than the allowed time and was stopped.")
                 percent = _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids, runner.external)
                 if stop_at is None and _completed(result_file, model_out):
                     stop_at = time.monotonic() + AFTER_RESULT_SECONDS

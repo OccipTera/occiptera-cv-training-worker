@@ -101,6 +101,17 @@ def test_a_completed_run_uploads_the_weights_and_the_documents(run, monkeypatch,
     assert result["metrics_final"] == {"map5095": 0.5}
 
 
+def test_a_normal_run_completes_with_the_default_maximum(run, monkeypatch, tmp_path):
+    install_stub(monkeypatch, tmp_path)
+    request, blob, settings = run
+    assert training_handler.MAX_EXTERNAL_RUN_SECONDS == 12 * 3600
+
+    result = training_handler.run_training(_context(request))
+
+    assert result["results"] == ["metrics-series"]
+    assert blob.download_bytes(settings.blob.training_container, request["artifact_key"]) == b"w" * 1024
+
+
 def test_the_runner_gets_a_ready_coco_dataset_and_a_request_of_local_paths(run, monkeypatch, tmp_path):
     install_stub(monkeypatch, tmp_path)
     request, _, _ = run
@@ -193,6 +204,30 @@ def test_an_oversize_event_line_is_ignored(run, monkeypatch, tmp_path):
 
     assert [p["epoch"] for p in result["metrics"]] == [1, 2, 3]
     assert all(len(json.dumps(event)) < 10_000 for event in ctx.events)
+
+
+def test_a_run_over_the_maximum_duration_is_stopped_and_failed(run, monkeypatch, tmp_path):
+    install_stub(monkeypatch, tmp_path, mode="hang")
+    monkeypatch.setattr(training_handler, "MAX_EXTERNAL_RUN_SECONDS", 3)
+    request, _, _ = run
+    ctx = _context(request)
+    started = []
+    real_popen = training_handler.subprocess.Popen
+
+    def spy(args, **kwargs):
+        process = real_popen(args, **kwargs)
+        started.append(process)
+        return process
+
+    monkeypatch.setattr(training_handler.subprocess, "Popen", spy)
+    begun = time.monotonic()
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(ctx)
+
+    assert caught.value.safe_message == "The training run took longer than the allowed time and was stopped."
+    assert time.monotonic() - begun < 60
+    assert started[0].poll() is not None  # the runner was stopped, not left behind
 
 
 def test_a_stop_kills_a_runner_that_hangs(run, monkeypatch, tmp_path):
