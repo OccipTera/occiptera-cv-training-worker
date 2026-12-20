@@ -12,7 +12,7 @@
        TCP connection to a listener on this machine and to a public address, a file of a sibling run and a file only the service
        account may read,
     4. prints the result between two PASTE lines,
-    5. in a finally block removes the grant, the task and the scratch folder, and deletes any leftover container profile.
+    5. in a finally block removes the grant it added, the task and the scratch folder.
   It never touches the connector's data folder, configuration or credential, does not change or restart the service, and starts no GPU
   job beyond a few tensor operations.
 .PARAMETER BaseLayer
@@ -38,24 +38,38 @@ $python = Join-Path $BaseLayer 'python\python.exe'
 foreach ($p in @($python, (Join-Path $RoleLayer 'site-packages'), (Join-Path $repo 'training_worker\sandbox\windows.py'))) {
     if (-not (Test-Path $p)) { throw "Not found: $p" }
 }
-$work = Join-Path $env:ProgramData 'cvfoundry-check310'
+$work = Join-Path $env:ProgramData ('cvfoundry-check310-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+foreach ($layer in @($BaseLayer, $RoleLayer)) {
+    if ((Get-Item -LiteralPath $layer).PSIsContainer -eq $false -or (Split-Path -Leaf (Split-Path -Parent $layer)) -ne 'layers') { throw "$layer is not a layer folder (expected a folder directly under the connector's layers folder)." }
+}
 $taskName = 'CVFoundry-Check310'
 $granted = New-Object System.Collections.Generic.List[string]
 $capSid = $null
 
 try {
-    Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $work) { throw "$work already exists." }
+    New-Item -ItemType Directory -Path $work | Out-Null
+    # only SYSTEM, Administrators and the service account may use the scratch folder (ProgramData lets every user add files)
+    & icacls $work /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${ServiceAccount}:(OI)(CI)(M)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'icacls failed on the scratch folder' }
     New-Item -ItemType Directory -Path (Join-Path $work 'src') | Out-Null
     Copy-Item (Join-Path $repo 'training_worker') (Join-Path $work 'src\training_worker') -Recurse -Exclude '__pycache__'
     Copy-Item (Join-Path $repo 'scripts\check_windows_sandbox.py') $work
-    & icacls $work /grant "${ServiceAccount}:(OI)(CI)(M)" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'icacls failed on the scratch folder' }
 
-    $env:PYTHONPATH = (Join-Path $work 'src') + ';' + (Join-Path $RoleLayer 'site-packages')
-    $capSid = (& $python -I -c "import sys; sys.path[:0] = sys.argv[1:]; from training_worker.sandbox import windows; print(windows.capability_sid())" (Join-Path $work 'src') (Join-Path $RoleLayer 'site-packages')).Trim()
+    # the capability SID is derived here, without starting the layer's python in an elevated shell
+    Add-Type -Namespace Cvf -Name Cap -MemberDefinition @'
+[DllImport("kernelbase.dll", CharSet = CharSet.Unicode)] public static extern bool DeriveCapabilitySidsFromName(string n, out IntPtr g, out uint gc, out IntPtr s, out uint c);
+[DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr str);
+'@
+    $g = [IntPtr]::Zero; $gc = 0; $s = [IntPtr]::Zero; $c = 0
+    if (-not [Cvf.Cap]::DeriveCapabilitySidsFromName('cvfoundryTrainingRunner', [ref]$g, [ref]$gc, [ref]$s, [ref]$c) -or $c -lt 1) { throw 'Could not derive the capability SID.' }
+    $str = [IntPtr]::Zero
+    [void][Cvf.Cap]::ConvertSidToStringSidW([Runtime.InteropServices.Marshal]::ReadIntPtr($s), [ref]$str)
+    $capSid = [Runtime.InteropServices.Marshal]::PtrToStringUni($str)
     if ($capSid -notmatch '^S-1-15-3-') { throw "Could not derive the capability SID (got: $capSid). Is cvf_core in the role layer?" }
     Write-Host "== Capability SID (cvfoundryTrainingRunner): $capSid"
     foreach ($folder in @($BaseLayer, $RoleLayer)) {
+        if ((& icacls $folder) -match [regex]::Escape($capSid)) { continue }  # already granted (by the connector): leave it as it is
         & icacls $folder /grant "*${capSid}:(OI)(CI)(RX)" | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "icacls grant failed on $folder" }
         $granted.Add($folder)
@@ -83,6 +97,6 @@ finally {
     Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
     if ($capSid) { foreach ($folder in $granted) { & icacls $folder /remove:g "*$capSid" /T /C 2>&1 | Out-Null } }
-    Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host 'Done: the grant on the layers, the task and the scratch folder are removed.'
+    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host 'Done: the grant this script added, the task and the scratch folder are removed.'
 }

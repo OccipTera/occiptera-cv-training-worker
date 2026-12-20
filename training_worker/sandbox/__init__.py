@@ -11,6 +11,7 @@ object (``windows.py``); ``prepare_run()`` sets that boundary up before the run'
 
 from __future__ import annotations
 
+import ctypes
 import glob
 import json
 import os
@@ -187,7 +188,7 @@ def remove_leftovers() -> int:
 def prepare_run(run_id: str, data_dir: Path, runner_dir: Path):
     """Set up the boundary of one run before anything is staged: Windows creates the run's AppContainer and gives it ``data_dir``
     (read) and ``runner_dir`` (modify) through inheritable entries, so every file made there later has them. Both folders must exist
-    and be empty. Elsewhere there is nothing to prepare and the answer is None. The caller passes the result to ``start()`` and calls
+    (what is already in them gets the entries too). Elsewhere there is nothing to prepare and the answer is None. The caller passes the result to ``start()`` and calls
     ``close()`` on it when the run ends. Raises :class:`SandboxUnavailableError` when the boundary cannot be made.
     """
     if sys.platform != "win32":
@@ -199,7 +200,7 @@ def prepare_run(run_id: str, data_dir: Path, runner_dir: Path):
         boundary = windows.RunBoundary(run_id)
         boundary.grant_read(data_dir)
         boundary.grant_modify(runner_dir)
-    except (windows.WindowsSandboxError, OSError) as exc:
+    except (windows.WindowsSandboxError, OSError, ValueError, TypeError, ctypes.ArgumentError) as exc:
         if boundary is not None:
             boundary.close()
         raise SandboxUnavailableError(f"could not set up the run's container: {exc}") from exc
@@ -411,7 +412,7 @@ def start(
             raise SandboxUnavailableError("the run's container was not prepared")
         try:
             return windows.start(run, argv, env, cwd, output)
-        except (windows.WindowsSandboxError, OSError) as exc:
+        except (windows.WindowsSandboxError, OSError, ValueError, TypeError, ctypes.ArgumentError) as exc:
             raise SandboxUnavailableError(f"could not start the runner in its container: {exc}") from exc
     if not sys.platform.startswith("linux"):
         raise SandboxUnavailableError("there is no launcher for this platform yet")

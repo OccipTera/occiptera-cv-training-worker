@@ -406,8 +406,8 @@ class RunBoundary:
         self._desktop = False
         try:
             self.sid = create_profile(self.name)
+            self._desktop = True  # set first: a half-made grant must still be revoked by close()
             set_desktop_access(self.sid, True)
-            self._desktop = True
         except BaseException:
             self.close()
             raise
@@ -498,8 +498,6 @@ PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x20002
 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x20009
 STARTF_USESTDHANDLES = 0x100
 HANDLE_FLAG_INHERIT = 1
-STILL_ACTIVE = 259
-WAIT_OBJECT_0 = 0
 WAIT_TIMEOUT = 0x102
 
 
@@ -515,6 +513,11 @@ def _job() -> int:
         error = ctypes.get_last_error()
         api().CloseHandle(job)
         raise WindowsSandboxError(f"limiting the job failed (Win32 error {error})")
+    ui = ctypes.c_uint(0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80)  # HANDLES DESKTOP DISPLAYSETTINGS EXITWINDOWS GLOBALATOMS SYSTEMPARAMETERS READCLIPBOARD WRITECLIPBOARD
+    if not api().SetInformationJobObject(job, 4, ctypes.byref(ui), ctypes.sizeof(ui)):  # BasicUIRestrictions
+        error = ctypes.get_last_error()
+        api().CloseHandle(job)
+        raise WindowsSandboxError(f"limiting the job's window access failed (Win32 error {error})")
     return job
 
 
@@ -590,8 +593,9 @@ class WindowsProcess:
             if self._job:
                 api().TerminateJobObject(self._job, 1)  # again: a process made in the race window is in the job too
             time.sleep(0.05)
-        self.group_clean = self._active() == 0 and self.poll() is not None
-        if not self.group_clean:
+        clean = self._active() == 0 and self.poll() is not None
+        self.group_clean = clean if self.group_clean is None else (self.group_clean and clean)  # a failure stays reported
+        if not clean:
             print(f"[sandbox] could not end all processes of runner {self.pid}", flush=True)
         self._release()
         return bool(self.group_clean)
