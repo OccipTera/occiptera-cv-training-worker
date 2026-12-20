@@ -26,3 +26,11 @@ from cvf_core.testing.datasets import make_worker_env  # noqa: E402
 @pytest.fixture()
 def worker_env(tmp_path, monkeypatch):
     return make_worker_env(tmp_path, monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _a_worker_that_is_not_marked_unsafe(monkeypatch):
+    """The sticky "no more external runners" flag of the sandbox starts clear in every test."""
+    from training_worker import sandbox
+
+    monkeypatch.setattr(sandbox, "_unsafe", None)

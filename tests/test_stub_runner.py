@@ -116,9 +116,10 @@ def test_the_runner_gets_a_ready_coco_dataset_and_a_request_of_local_paths(run, 
     install_stub(monkeypatch, tmp_path)
     request, _, _ = run
     seen = {}
-    real_popen = training_handler.subprocess.Popen
+    real_start = training_handler.sandbox.start
 
-    def spy(args, **kwargs):
+    def spy(policy, args, env, cwd, *rest):
+        kwargs = {"cwd": str(cwd), "env": env}
         body = json.loads(Path(args[-3]).read_text(encoding="utf-8"))
         data_dir = Path(body["local_data_dir"])
         seen.update(
@@ -126,9 +127,9 @@ def test_the_runner_gets_a_ready_coco_dataset_and_a_request_of_local_paths(run, 
             images=sorted(p.relative_to(data_dir).as_posix() for p in (data_dir / "images").rglob("*.jpg")),
             annotations=sorted(p.name for p in (data_dir / "annotations").glob("*.json")),
         )
-        return real_popen(args, **kwargs)
+        return real_start(policy, args, env, cwd, *rest)
 
-    monkeypatch.setattr(training_handler.subprocess, "Popen", spy)
+    monkeypatch.setattr(training_handler.sandbox, "start", spy)
     training_handler.run_training(_context(request))
 
     body = seen["body"]
@@ -143,7 +144,10 @@ def test_the_runner_gets_a_ready_coco_dataset_and_a_request_of_local_paths(run, 
     assert seen["images"] == ["images/train/000000.jpg", "images/val/000001.jpg"]
     assert "instances_train.json" in seen["annotations"]
     assert seen["args"][1] == "-I"
-    assert seen["kwargs"]["cwd"] and Path(body["local_data_dir"]).parent == Path(seen["kwargs"]["cwd"])
+    # the runner works in scratch/runner, next to (not inside) the data it reads; its temp and home folders are there too
+    scratch = Path(body["local_data_dir"]).parent
+    assert Path(seen["kwargs"]["cwd"]) == scratch / "runner" and Path(body["local_model_dir"]) == scratch / "runner" / "model-out"
+    assert seen["kwargs"]["env"]["TMPDIR"] == str(scratch / "runner" / "tmp") and seen["kwargs"]["env"]["HOME"] == str(scratch / "runner" / "home")
     # no container, key, tenant or video reference reaches the runner
     text = json.dumps(body)
     assert "source-videos" not in text and "tenant" not in text and request["artifact_key"] not in text
@@ -212,14 +216,14 @@ def test_a_run_over_the_maximum_duration_is_stopped_and_failed(run, monkeypatch,
     request, _, _ = run
     ctx = _context(request)
     started = []
-    real_popen = training_handler.subprocess.Popen
+    real_start = training_handler.sandbox.start
 
-    def spy(args, **kwargs):
-        process = real_popen(args, **kwargs)
+    def spy(*args, **kwargs):
+        process = real_start(*args, **kwargs)
         started.append(process)
         return process
 
-    monkeypatch.setattr(training_handler.subprocess, "Popen", spy)
+    monkeypatch.setattr(training_handler.sandbox, "start", spy)
     begun = time.monotonic()
 
     with pytest.raises(NonRetryable) as caught:
@@ -236,14 +240,14 @@ def test_a_stop_kills_a_runner_that_hangs(run, monkeypatch, tmp_path):
     cancel = threading.Event()
     ctx = _context(request, cancel)
     started = []
-    real_popen = training_handler.subprocess.Popen
+    real_start = training_handler.sandbox.start
 
-    def spy(args, **kwargs):
-        process = real_popen(args, **kwargs)
+    def spy(*args, **kwargs):
+        process = real_start(*args, **kwargs)
         started.append(process)
         return process
 
-    monkeypatch.setattr(training_handler.subprocess, "Popen", spy)
+    monkeypatch.setattr(training_handler.sandbox, "start", spy)
     threading.Timer(3.0, cancel.set).start()
     begun = time.monotonic()
 
@@ -298,13 +302,13 @@ def test_the_request_cannot_choose_the_runner(run, monkeypatch, tmp_path):
     install_stub(monkeypatch, tmp_path)
     request, _, _ = run
     seen = {}
-    real_popen = training_handler.subprocess.Popen
+    real_start = training_handler.sandbox.start
 
-    def spy(args, **kwargs):
+    def spy(policy, args, *rest):
         seen["body"] = json.loads(Path(args[-3]).read_text(encoding="utf-8"))
-        return real_popen(args, **kwargs)
+        return real_start(policy, args, *rest)
 
-    monkeypatch.setattr(training_handler.subprocess, "Popen", spy)
+    monkeypatch.setattr(training_handler.sandbox, "start", spy)
     training_handler.run_training(_context({**request, "runner": "ultralytics", "task": "segment", "layout": "yolo-boxes", "argv": ["x"]}))
 
     assert (seen["body"]["task"], seen["body"]["layout"]) == ("detect", "coco-boxes")

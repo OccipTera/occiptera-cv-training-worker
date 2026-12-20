@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -49,7 +50,7 @@ from cvf_core.downloads import DownloadRefused, DownloadTransportError, ensure_f
 from cvf_core.worker.envconfig import child_env, env_str
 from cvf_core.worker.events import legacy_sink
 from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
-from training_worker import predictions
+from training_worker import predictions, sandbox
 from training_worker import training_service as legacy
 from training_worker.runners import UnsupportedFamilyError, resolve_family
 
@@ -95,18 +96,39 @@ def _run_training(ctx: RunContext) -> dict:
         print(f"[training {run_id}] {exc}", flush=True)
         raise NonRetryable(UNSUPPORTED_FAMILY) from exc
     runner = plan.runner
+    if runner.external and not env_str("FOUNDRY_RUN_DIR") and isinstance(request.get("source_video"), dict):
+        # In the cloud the worker fetches the video itself; a path a message carries is never cut into a runner's data.
+        request["source_video"] = {key: value for key, value in request["source_video"].items() if key != "local_path"}
+    if runner.external:
+        # Fail closed (1 of 2): an external runner never starts on a machine that cannot confine it, and nothing is downloaded first.
+        status = sandbox.available(connector=bool(env_str("FOUNDRY_RUN_DIR")))
+        if not status.available:
+            print(f"[training {run_id}] {status.line()}", flush=True)
+            raise NonRetryable(SANDBOX_UNAVAILABLE_CONNECTOR if env_str("FOUNDRY_RUN_DIR") else SANDBOX_UNAVAILABLE)
     request["task"] = plan.task
     metric_ids = _event_metric_ids(contract, plan.family)
 
     with tempfile.TemporaryDirectory(prefix=f"train-{run_id}-") as scratch:
         scratch_dir = Path(scratch)
-        request_file = scratch_dir / "request.json"
-        result_file = scratch_dir / "result.json"
-        log_file = scratch_dir / "worker.log.jsonl"
+        # An external runner works inside ``scratch/runner`` only (it may write there and nowhere else) and reads ``scratch/data``;
+        # the Ultralytics runner keeps its layout at the scratch root.
+        work_dir = scratch_dir / "runner" if runner.external else scratch_dir
+        if runner.external:
+            # The worker creates everything the runner writes to, so the runner never has to (and may not) create, replace or link
+            # a name in this folder: three folders, and the result and events files it may only write into.
+            for name in ("model-out", "tmp", "home"):
+                (work_dir / name).mkdir(parents=True, exist_ok=True)
+            for name in ("result.json", "events.jsonl"):
+                (work_dir / name).touch()
+        request_file = work_dir / "request.json"
+        result_file = work_dir / "result.json"
+        log_file = work_dir / ("events.jsonl" if runner.external else "worker.log.jsonl")
 
         ctx.report("preparing", 0.0)
         ctx.check_cancel()
         base_weights = _stage_base_weights(request, plan)
+        # Always the staged value (None clears what a queue message carried): this path is a grant for the runner to read.
+        request.pop("base_weights", None)
         if base_weights:
             request["base_weights"] = base_weights
         if plan.layout in FRAME_SIZE_LAYOUTS:
@@ -119,7 +141,7 @@ def _run_training(ctx: RunContext) -> dict:
         if not (request.get("source_video") or {}).get("local_path"):
             _fetch_source_video(request, scratch_dir, run_id)
         # The training process touches no storage: it leaves the best weights here and this handler uploads them.
-        model_out = scratch_dir / "model-out"
+        model_out = work_dir / "model-out"
         request["local_model_dir"] = str(model_out)
         if runner.external:
             run_request = _prepare_external_request(request, plan, contract, staged, scratch_dir, ctx)
@@ -137,43 +159,72 @@ def _run_training(ctx: RunContext) -> dict:
 
         ctx.report("training", 0.0)
         ctx.check_cancel()
-        options: dict = {"start_new_session": os.name != "nt"}
-        if runner.external:
-            options["cwd"] = str(scratch_dir)
-        deadline = time.monotonic() + MAX_EXTERNAL_RUN_SECONDS if runner.external else None
-        process = subprocess.Popen(
-            runner.command(request_file, result_file, log_file),
-            env=runner.environment(child_env()),
-            **options,
-        )
+        process = None
+        deadline = None
+        runner_output = None
+        shm_before = sandbox.shm_snapshot() if runner.external and getattr(runner, "shared_memory", False) else None
+        if not runner.external:
+            process = subprocess.Popen(
+                runner.command(request_file, result_file, log_file),
+                env=runner.environment(child_env()),
+                start_new_session=os.name != "nt",
+            )
         tail_state = {"offset": 0, "seq": 0}
         metrics: list[dict] = []
         percent = 0.0
         stop_at = None
         try:
+            if runner.external:
+                # Started inside the try, so a cancel or an error right after the launcher reports still stops and cleans up.
+                runner_output = (scratch_dir / "runner-output.log").open("wb")  # what the runner prints; the worker owns it
+                process = _start_sandboxed(
+                    ctx, runner, run_id, request_file, result_file, log_file, work_dir, staged.data_dir, request, runner_output
+                )
+                deadline = time.monotonic() + (plan.max_run_seconds or MAX_EXTERNAL_RUN_SECONDS)
             while process.poll() is None:
                 if ctx.cancelled:
-                    legacy._terminate_worker(process)
+                    _stop(process, graceful=True)
                     raise Cancelled()
                 if deadline is not None and time.monotonic() >= deadline:
                     print(f"[training {run_id}] the training run exceeded the maximum duration and was stopped", flush=True)
-                    _kill(process)
+                    _stop(process)
                     raise NonRetryable("The training run took longer than the allowed time and was stopped.")
                 percent = _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids, runner.external)
                 if stop_at is None and _completed(result_file, model_out):
                     stop_at = time.monotonic() + AFTER_RESULT_SECONDS
                 if stop_at is not None and time.monotonic() >= stop_at:
                     print(f"[training {run_id}] the training process stayed after its result and was stopped", flush=True)
-                    _kill(process)
+                    _stop(process)
                     break
                 time.sleep(POLL_SECONDS)
             _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids, runner.external)
         finally:
-            if process.poll() is None:
-                _kill(process)
+            if runner.external:
+                # Always end the whole group, also when the leader exited on its own: a child it left behind must not outlive the run.
+                if process is not None:
+                    process.stop()
+                if runner_output is not None:
+                    runner_output.close()
+                # Nothing the runner left in the shared memory folder may reach the next run (or be linked into its output).
+                shm_clean = sandbox.shm_cleanup(shm_before)
+                if not shm_clean:  # sticky: this worker runs no further external runner until it is restarted
+                    sandbox.mark_unsafe("shared memory left by a runner could not be removed")
+                    print(f"[training {run_id}] files the runner left in shared memory could not be removed", flush=True)
+                if process is not None and process.returncode not in (0, None):
+                    _log_runner_output(run_id, scratch_dir / "runner-output.log")
+                if not shm_clean:
+                    raise NonRetryable(RUNNER_NOT_STOPPED)  # replaces a cancel or an error: a failed cleanup is not hidden
+            elif process.poll() is None:
+                _stop(process)
 
         if ctx.cancelled:
             raise Cancelled()
+        if runner.external:
+            if not process.group_clean:
+                print(f"[training {run_id}] a process of the runner could not be stopped", flush=True)
+                raise NonRetryable(RUNNER_NOT_STOPPED)
+            # Nothing of the runner is alive now. The folder it wrote to must still hold plain files and folders only.
+            _check_runner_output(work_dir, run_id)
         result = _parse_runner_result(result_file, model_out)
         status = result.status if result is not None else None
         if status == "cancelled":
@@ -198,6 +249,13 @@ def _run_training(ctx: RunContext) -> dict:
         raise NonRetryable(classify_training_error(raw_error))
 
 
+SANDBOX_UNAVAILABLE = "This model family cannot run safely on this worker, so the run did not start."
+SANDBOX_UNAVAILABLE_CONNECTOR = (
+    "This model family cannot run safely on this computer yet, so the run did not start. Move the run to the cloud."
+)
+RUNNER_NOT_STOPPED = "The training run could not be stopped cleanly and was failed."
+# How long the launcher may take to report that the sandbox is in force.
+SANDBOX_APPLIED_SECONDS = sandbox.APPLIED_SECONDS
 UNSUPPORTED_FAMILY = "This worker cannot train that model family. Update the training component, or choose another model."
 # The views whose builder reads the frame size (the version's manifest.json): a run cannot read that file everywhere.
 FRAME_SIZE_LAYOUTS = ("yolo-polygons", "coco-boxes")
@@ -217,6 +275,94 @@ def _parse_runner_result(result_file: Path, out_dir: Path):
     return parsed
 
 
+def _start_sandboxed(ctx, runner, run_id: str, request_file, result_file, log_file, work_dir: Path, data_dir: Path, request: dict, output):
+    """Start an external runner inside the sandbox; fail closed (2 of 2) unless the launcher reports it applied."""
+    policy = sandbox.runner_policy(
+        data_dir, work_dir, request.get("base_weights"), getattr(runner, "read_paths", ()), getattr(runner, "shared_memory", False)
+    )
+    env = runner.environment(child_env())
+    for name in ("TMPDIR", "TMP", "TEMP"):
+        env[name] = str(work_dir / "tmp")
+    env["HOME"] = str(work_dir / "home")
+    refused = SANDBOX_UNAVAILABLE_CONNECTOR if env_str("FOUNDRY_RUN_DIR") else SANDBOX_UNAVAILABLE
+    begun = time.monotonic()
+    try:
+        process = sandbox.start(policy, runner.command(request_file, result_file, log_file), env, work_dir, child_env(), output)
+    except sandbox.SandboxUnavailableError as exc:
+        print(f"[training {run_id}] sandbox not started: {exc}", flush=True)
+        raise NonRetryable(refused) from exc
+    try:
+        report = process.wait_applied(SANDBOX_APPLIED_SECONDS, lambda: ctx.cancelled)
+    except Exception as exc:
+        process.stop()  # whatever went wrong while waiting, nothing may keep running
+        print(f"[training {run_id}] sandbox status unreadable: {type(exc).__name__}", flush=True)
+        raise NonRetryable(refused) from exc
+    except BaseException:
+        process.stop()
+        raise
+    if not report.applied:
+        process.stop()
+        if ctx.cancelled:
+            raise Cancelled()
+        print(f"[training {run_id}] sandbox refused: {report.reason}", flush=True)
+        raise NonRetryable(refused)
+    print(
+        f"[training {run_id}] sandbox applied abi={report.abi} net={report.net} start_ms={round((time.monotonic() - begun) * 1000)}",
+        flush=True,
+    )
+    return process
+
+
+def _log_runner_output(run_id: str, path: Path, limit: int = 1024) -> None:
+    """The end of what a failed runner printed, to the worker's own log (never to the run's events).
+
+    It is third-party text: control characters are dropped and every line is prefixed, so it cannot pose as a log line.
+    """
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - limit))
+            tail = stream.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return
+    lines = ["".join(ch for ch in line if ch.isprintable()) for line in tail.splitlines()]
+    text = "\n".join(f"  runner> {line}" for line in lines if line.strip())
+    if text:
+        print(f"[training {run_id}] the runner's last output:\n{text}", flush=True)
+
+
+def _check_runner_output(work_dir: Path, run_id: str) -> None:
+    """After the runner is dead: its output folder is a real folder holding plain files and folders, no links of any kind.
+
+    Landlock already denies the runner the right to make a link, so this is the worker's own check before it uploads
+    anything (a link out of ``model-out`` would make the worker read a file the runner may not).
+    """
+    problem = None
+    try:
+        root = os.lstat(work_dir / "model-out")
+        if not stat.S_ISDIR(root.st_mode):
+            problem = "the output folder is not a folder"
+        for name in ("result.json", "events.jsonl"):
+            if problem is None and not stat.S_ISREG(os.lstat(work_dir / name).st_mode):
+                problem = f"{name} is not a plain file"
+        def unreadable(error: OSError) -> None:
+            raise error  # a folder that cannot be listed is a folder that was not checked
+
+        for folder, dirs, files in os.walk(work_dir / "model-out", followlinks=False, onerror=unreadable):
+            if problem:
+                break
+            for name in (*dirs, *files):
+                mode = os.lstat(os.path.join(folder, name)).st_mode
+                if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                    problem = "the output folder holds a link or a special file"
+                    break
+    except OSError:
+        problem = "the output folder is missing"
+    if problem:
+        print(f"[training {run_id}] runner output refused: {problem}", flush=True)
+        raise NonRetryable(RESULT_MISMATCH)
+
+
 def _stage_base_weights(request: dict, plan) -> str | None:
     """The local path of the model's base weights for a family whose weights the catalogue pins; None for the others.
 
@@ -231,7 +377,12 @@ def _stage_base_weights(request: dict, plan) -> str | None:
         raise NonRetryable(WEIGHTS_UNAVAILABLE)
     folder = Path(env_str("FOUNDRY_MODEL_DIR", IMAGE_MODEL_DIR)) / "weights"
     try:
-        return ensure_file(str(folder / model.weights.file), model.weights.url, model.weights.sha256)
+        staged = ensure_file(str(folder / model.weights.file), model.weights.url, model.weights.sha256)
+        try:
+            Path(staged).resolve().relative_to(folder.resolve())
+        except (OSError, ValueError):
+            raise NonRetryable(WEIGHTS_UNAVAILABLE) from None
+        return staged
     except DownloadRefused as exc:
         print(f"[training {request.get('run_id')}] base weights: {exc}", flush=True)
         raise NonRetryable(WEIGHTS_UNAVAILABLE) from exc
@@ -575,16 +726,45 @@ def _live_points(metrics: list[dict]) -> list[dict]:
         limit = max(2, limit - max(1, limit // 10))
 
 
-def _read_events(log_file: Path, state: dict) -> list[bytes]:
-    """The complete new lines of the events file, each at most ``MAX_EVENT_LINE_BYTES`` (longer ones are skipped, never held in memory)."""
-    lines: list[bytes] = []
+# The most bytes of the events file read in one poll, so a runner (or a link it planted) cannot keep the loop busy.
+MAX_EVENT_BYTES_PER_POLL = 4 * 1024 * 1024
+
+
+def _open_events(log_file: Path):
+    """The events file as a binary stream, or None when it is not a plain file: never through a link, never a device or pipe."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(log_file, flags)
     try:
-        with log_file.open("rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode) or stat.S_ISLNK(os.lstat(log_file).st_mode):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _read_events(log_file: Path, state: dict) -> list[bytes]:
+    """The complete new lines of the events file, each at most ``MAX_EVENT_LINE_BYTES`` (longer ones are skipped, never held in memory).
+
+    Reads at most ``MAX_EVENT_BYTES_PER_POLL`` bytes per call and only from a plain file.
+    """
+    lines: list[bytes] = []
+    budget = MAX_EVENT_BYTES_PER_POLL
+    try:
+        stream = _open_events(log_file)
+        if stream is None:
+            return lines
+        with stream:
             stream.seek(state.setdefault("report_offset", 0))
-            while len(lines) < MAX_EVENT_LINES_PER_POLL:
+            while len(lines) < MAX_EVENT_LINES_PER_POLL and budget > 0:
                 chunk = stream.readline(MAX_EVENT_LINE_BYTES + 2)
                 if not chunk:
                     break
+                budget -= len(chunk)
                 complete = chunk.endswith(b"\n")
                 if state.get("discarding"):
                     state["report_offset"] += len(chunk)
@@ -656,6 +836,16 @@ def _completed(result_file: Path, out_dir: Path) -> bool:
     """Whether the runner has written a completed result (read through core: bounded, an object, never through a link)."""
     parsed = parse_result(result_file, out_dir)
     return parsed is not None and parsed.status == "completed"
+
+
+def _stop(process, graceful: bool = False) -> None:
+    """Stop a runner: a sandboxed one with everything it started; the Ultralytics one as it always was."""
+    if hasattr(process, "stop"):
+        process.stop()
+    elif graceful:
+        legacy._terminate_worker(process)
+    else:
+        _kill(process)
 
 
 def _kill(process: subprocess.Popen) -> None:
