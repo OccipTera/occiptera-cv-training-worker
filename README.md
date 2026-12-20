@@ -35,7 +35,7 @@ repository owns the job's settings and everything else about it.
 The runtime bundle for a user's own machine (`bundle.yaml`) is built, signed and uploaded by the infrastructure
 repository's `publish-bundle.yml`; this repository only starts it.
 1. A bundle version is a tag `bundle-vX.Y.Z` (dotted numbers, new every time, never moved or reused) on a commit that is
-   already on `development`. Only maintainers can create these tags.
+   already on `development`. These tags are restricted by a tag ruleset (set by the owner).
 2. The tag runs `.github/workflows/bundle.yml` (environment `bundle-dispatch`, secret `BUNDLE_DISPATCH_TOKEN`). It checks the
    tag name and that the commit is on `development`, reads the core tag from `requirements_core.txt`
    (`scripts/bundle_dispatch.py`) and starts `publish-bundle.yml` with role `training`, the version, the tag and the core tag.
