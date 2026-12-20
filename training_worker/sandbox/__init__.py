@@ -18,7 +18,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,7 +28,8 @@ __all__ = [
 
 LAUNCHER_SCRIPT = Path(__file__).with_name("launch.py")
 APPLIED_SECONDS = 10.0
-REFUSED_EXIT = 97
+CONNECTOR_MIN_ABI = 9  # Landlock ABI that mediates connecting to pathname unix sockets (Docker, D-Bus, ssh-agent, resolved)
+GROUP_GONE_SECONDS = 5.0
 MAX_POLICY_BYTES = 60_000  # one pipe buffer: the launcher reads it after the worker has closed its end
 
 SYSTEM_READ_EXEC = ("/usr", "/lib", "/lib64", "/bin", "/sbin")
@@ -36,6 +37,7 @@ SYSTEM_READ = (
     "/proc", "/sys", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/etc/passwd", "/etc/group",
     "/etc/nsswitch.conf",
 )
+RUNNER_WRITABLE = ("model-out", "tmp", "home", "result.json", "events.jsonl")
 SYSTEM_READ_WRITE = ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/shm")
 
 
@@ -77,8 +79,13 @@ class SandboxReport:
     reason: str | None = None
 
 
-def available() -> SandboxStatus:
-    """Whether a runner can be confined on this machine. Applies nothing to this process."""
+def available(connector: bool = False) -> SandboxStatus:
+    """Whether a runner can be confined on this machine. Applies nothing to this process.
+
+    On a user's own computer (``connector``) Landlock below ABI 9 cannot stop a runner from connecting to the pathname unix
+    sockets of the user's session (the Docker socket, D-Bus, ssh-agent, a local resolver), so there it is not available
+    (fail closed); the cloud image has no such sockets and keeps the ABI 3 minimum.
+    """
     if not sys.platform.startswith("linux"):
         return SandboxStatus(False, sys.platform, "none", reason="there is no launcher for this platform yet")
     from training_worker.sandbox import linux
@@ -86,31 +93,47 @@ def available() -> SandboxStatus:
     reason = linux.unavailable_reason()
     if reason:
         return SandboxStatus(False, "linux", "none", reason=reason)
-    return SandboxStatus(True, "linux", "landlock+seccomp", abi=linux.landlock_abi())
+    abi = linux.landlock_abi()
+    if connector and abi < CONNECTOR_MIN_ABI:
+        return SandboxStatus(
+            False, "linux", "none", abi=abi,
+            reason=f"Landlock ABI {abi} does not confine unix sockets (needs {CONNECTOR_MIN_ABI}) and this is a user's computer",
+        )
+    return SandboxStatus(True, "linux", "landlock+seccomp", abi=abi)
 
 
 def runner_policy(
     data_dir: Path, runner_dir: Path, base_weights: str | None = None, read_paths: Sequence[str | Path] = ()
 ) -> SandboxPolicy:
-    """The Linux allow-list of decision 7 for one run: its data (read), its runner folder (read, write), system libraries."""
+    """The Linux allow-list of decision 7 for one run: its data (read), its output folders (read, write), system libraries.
+
+    The runner folder itself is not granted: the worker creates ``model-out``, ``tmp``, ``home``, ``result.json`` and
+    ``events.jsonl`` first, and the runner may write inside the three folders and write to the two files, but cannot create,
+    replace, rename or link anything beside them (so ``model-out`` cannot be swapped for a link the worker would follow).
+    """
     # ``pyvenv.cfg``: a Python started from a virtual environment (the image's /opt/venv) reads it first and aborts when it cannot.
-    read = [*SYSTEM_READ, str(Path(sys.prefix) / "pyvenv.cfg"), str(data_dir)]
+    read = [*SYSTEM_READ, str(Path(sys.prefix) / "pyvenv.cfg"), str(runner_dir / "request.json"), str(data_dir)]
     if base_weights:
         read.append(str(base_weights))
     return SandboxPolicy(
         read_exec=(*SYSTEM_READ_EXEC, sys.base_prefix, *(str(path) for path in read_paths)),
         read=tuple(read),
-        read_write=(str(runner_dir), *SYSTEM_READ_WRITE),
+        read_write=tuple(str(runner_dir / name) for name in RUNNER_WRITABLE) + SYSTEM_READ_WRITE,
         devices=tuple(sorted(glob.glob("/dev/nvidia*"))),
     )
 
 
 class SandboxedProcess:
-    """A runner started through the launcher. Has the parts of ``subprocess.Popen`` the handler uses, plus ``stop()``."""
+    """A runner started through the launcher. Has the parts of ``subprocess.Popen`` the handler uses, plus ``stop()``.
+
+    The launcher is the leader of a process group of its own and the runner (which cannot ``setsid`` or ``setpgid``: seccomp
+    refuses both) and everything it starts stay in it, so killing the group ends the tree.
+    """
 
     def __init__(self, process: subprocess.Popen, status_fd: int) -> None:
         self._process = process
         self._status_fd = status_fd
+        self.group_clean: bool | None = None  # set by stop(): whether no process of the group was left alive
 
     @property
     def pid(self) -> int:
@@ -126,8 +149,11 @@ class SandboxedProcess:
     def wait(self, timeout: float | None = None) -> int:
         return self._process.wait(timeout)
 
-    def wait_applied(self, timeout: float = APPLIED_SECONDS) -> SandboxReport:
-        """Read the launcher's one status line. Anything but a clear ``applied`` is a refusal (silence, a crash, garbage)."""
+    def wait_applied(self, timeout: float = APPLIED_SECONDS, should_stop: Callable[[], bool] | None = None) -> SandboxReport:
+        """Read the launcher's one status line. Anything but a clear ``applied`` is a refusal (silence, a crash, garbage).
+
+        ``should_stop`` is asked between short waits; when it says yes the wait ends with a refusal reason of "stopped".
+        """
         if self._status_fd < 0:
             return SandboxReport(False, reason="the status was already read")
         deadline = time.monotonic() + timeout
@@ -137,7 +163,9 @@ class SandboxedProcess:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return SandboxReport(False, reason="the launcher did not answer in time")
-                ready, _, _ = select.select([self._status_fd], [], [], remaining)
+                if should_stop is not None and should_stop():
+                    return SandboxReport(False, reason="stopped")
+                ready, _, _ = select.select([self._status_fd], [], [], min(remaining, 0.25))
                 if not ready:
                     continue
                 chunk = os.read(self._status_fd, 4096)
@@ -157,14 +185,23 @@ class SandboxedProcess:
         except (ValueError, KeyError, TypeError, AttributeError):
             return SandboxReport(False, reason="the launcher exited without reporting")
 
-    def stop(self) -> None:
-        """Kill the runner and everything it started, then reap it. Safe to call twice."""
-        pids = _descendants(self.pid) if self.poll() is None else []
-        try:
-            os.killpg(self.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        for pid in pids:
+    def stop(self) -> bool:
+        """Kill the runner and everything it started, reap the leader and check the group is empty. Safe to call twice.
+
+        Always ends the whole group, also when the leader has already exited (a background child may outlive it). Returns
+        whether no live process of the group remains; the answer is also kept in ``group_clean``.
+        """
+        pgid = self.pid
+        table = _proc_table()
+        members = _group_members(table, pgid)
+        victims = set(_descendants(table, pgid)) | set(members)
+        victims.discard(os.getpid())
+        if self.poll() is None or members:  # after the leader is reaped, only a group that still has a member is signalled
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for pid in victims:
             try:
                 os.kill(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
@@ -173,27 +210,50 @@ class SandboxedProcess:
             self._process.wait(15)
         except subprocess.TimeoutExpired:
             pass
+        deadline = time.monotonic() + GROUP_GONE_SECONDS
+        while True:
+            if not _group_members(_proc_table(), pgid):
+                self.group_clean = self.poll() is not None
+                break
+            if time.monotonic() >= deadline:
+                self.group_clean = False
+                break
+            time.sleep(0.05)
         if self._status_fd >= 0:
             os.close(self._status_fd)
             self._status_fd = -1
+        return bool(self.group_clean)
 
 
-def _descendants(root: int) -> list[int]:
-    """Every live descendant of ``root`` (a runner that left its process group is still found through its parent)."""
-    children: dict[int, list[int]] = {}
+def _proc_table() -> dict[int, tuple[int, int, str]]:
+    """{pid: (parent, process group, state)} for every process in /proc."""
+    table: dict[int, tuple[int, int, str]] = {}
     try:
         names = os.listdir("/proc")
     except OSError:
-        return []
+        return table
     for name in names:
         if not name.isdigit():
             continue
         try:
             stat = Path(f"/proc/{name}/stat").read_text(encoding="utf-8")
-            parent = int(stat[stat.rindex(")") + 2:].split()[1])
+            fields = stat[stat.rindex(")") + 2:].split()
+            table[int(name)] = (int(fields[1]), int(fields[2]), fields[0])
         except (OSError, ValueError, IndexError):
             continue
-        children.setdefault(parent, []).append(int(name))
+    return table
+
+
+def _group_members(table: dict[int, tuple[int, int, str]], pgid: int) -> list[int]:
+    """The live (not zombie) processes of process group ``pgid``."""
+    return [pid for pid, (_, group, state) in table.items() if group == pgid and state not in ("Z", "X")]
+
+
+def _descendants(table: dict[int, tuple[int, int, str]], root: int) -> list[int]:
+    """Every descendant of ``root`` (found through the parent links, so also one that left the group)."""
+    children: dict[int, list[int]] = {}
+    for pid, (parent, _, _) in table.items():
+        children.setdefault(parent, []).append(pid)
     found, queue = [], [root]
     while queue:
         for child in children.get(queue.pop(), ()):
@@ -214,10 +274,12 @@ def start(
     env: Mapping[str, str],
     cwd: str | Path,
     launcher_env: Mapping[str, str] | None = None,
+    output=None,
 ) -> SandboxedProcess:
     """Start ``argv`` inside the sandbox. The caller must still check ``wait_applied()`` and ``stop()`` on anything but applied.
 
-    ``env`` is the runner's environment; ``launcher_env`` is what the launcher itself starts with (it is our own code and is
+    The runner's standard input is ``/dev/null`` and its standard output and error go to ``output`` (a file the caller owns and
+    keeps) or to ``/dev/null``: it never inherits the worker's own descriptors. ``env`` is the runner's environment; ``launcher_env`` is what the launcher itself starts with (it is our own code and is
     replaced by the runner at the ``execve``). Raises :class:`SandboxUnavailableError` where there is no launcher.
     """
     if not sys.platform.startswith("linux"):
@@ -239,6 +301,9 @@ def start(
             env=dict(os.environ if launcher_env is None else launcher_env),
             cwd=str(cwd),
             pass_fds=(policy_read, status_write),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL if output is None else output,
+            stderr=subprocess.DEVNULL if output is None else subprocess.STDOUT,
             start_new_session=True,
         )
     except BaseException:

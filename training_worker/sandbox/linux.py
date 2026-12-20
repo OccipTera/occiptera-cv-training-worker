@@ -30,13 +30,10 @@ FS_READ_FILE = 1 << 2
 FS_READ_DIR = 1 << 3
 FS_REMOVE_DIR = 1 << 4
 FS_REMOVE_FILE = 1 << 5
-FS_MAKE_CHAR = 1 << 6
 FS_MAKE_DIR = 1 << 7
 FS_MAKE_REG = 1 << 8
 FS_MAKE_SOCK = 1 << 9
 FS_MAKE_FIFO = 1 << 10
-FS_MAKE_BLOCK = 1 << 11
-FS_MAKE_SYM = 1 << 12
 FS_REFER = 1 << 13  # ABI 2
 FS_TRUNCATE = 1 << 14  # ABI 3
 FS_IOCTL_DEV = 1 << 15  # ABI 5
@@ -49,7 +46,7 @@ READ = FS_READ_FILE | FS_READ_DIR
 READ_EXEC = READ | FS_EXECUTE
 READ_WRITE = (
     READ | FS_WRITE_FILE | FS_REMOVE_DIR | FS_REMOVE_FILE | FS_MAKE_DIR | FS_MAKE_REG | FS_MAKE_SOCK | FS_MAKE_FIFO
-    | FS_MAKE_SYM | FS_REFER | FS_TRUNCATE
+    | FS_REFER | FS_TRUNCATE  # no MAKE_SYM: a runner cannot plant a link the worker might follow
 )
 # What a rule on a file (not a folder) may carry: the kernel refuses a folder-only right on a file.
 FILE_RIGHTS = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV
@@ -78,7 +75,14 @@ NR_CLONE3 = 435
 NR_IO_URING = (425, 426, 427)  # setup, enter, register
 # ptrace, process_vm_readv, process_vm_writev, bpf, perf_event_open, userfaultfd, keyctl, add_key, request_key, unshare, setns,
 # mount, umount2, pivot_root, chroot
-EPERM_SYSCALLS = (101, 310, 311, 321, 298, 323, 250, 248, 249, 272, 308, 165, 166, 155, 161)
+# Also refused: setsid and setpgid, so the runner and everything it starts stay in one process group that the worker can kill whole;
+# the other mount-family calls and the file-handle calls (all need privilege or a user namespace today; defence in depth).
+EPERM_SYSCALLS = (
+    101, 310, 311, 321, 298, 323, 250, 248, 249, 272, 308, 165, 166, 155, 161,
+    112, 109,  # setsid, setpgid
+    304, 303,  # open_by_handle_at, name_to_handle_at
+    430, 431, 432, 433, 428, 429, 442,  # fsopen, fsconfig, fsmount, fspick, open_tree, move_mount, mount_setattr
+)
 CLONE_NEW_MASK = (
     0x00020000  # CLONE_NEWNS
     | 0x02000000  # CLONE_NEWCGROUP

@@ -214,13 +214,42 @@ def test_the_real_launcher_refuses_a_path_it_cannot_grant_and_runs_nothing(tmp_p
     assert not marker.exists()
 
 
+def _alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return False
+    return state not in ("Z", "X")
+
+
+def _wait_dead(pid: int) -> bool:
+    for _ in range(50):
+        if not _alive(pid):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_a_runner_cannot_start_a_session_or_leave_its_group(run, monkeypatch, tmp_path):
+    found = _probe(run, monkeypatch, tmp_path, lambda fields: {"setsid": {"kind": "setsid"}})
+    assert found["setsid"] == "EPERM"
+
+
+def test_a_child_left_behind_by_a_runner_that_exited_is_killed(run, monkeypatch, tmp_path):
+    found = _probe(run, monkeypatch, tmp_path, lambda fields: {"child": {"kind": "background"}})
+    child = int(found["child"].split(":")[1])
+    assert _wait_dead(child)  # the stub exited normally; the handler still ended the whole group
+
+
 def test_stop_ends_the_runner_and_what_it_started(tmp_path):
     runner_dir = tmp_path / "runner"
     runner_dir.mkdir()
-    marker = runner_dir / "child.pid"  # the runner may write here and nowhere else
+    for name in ("tmp", "home", "model-out"):
+        (runner_dir / name).mkdir()
+    marker = runner_dir / "tmp" / "child.pid"  # the runner may write here and nowhere else
     code = (
         "import subprocess, sys, time;"
-        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'], start_new_session=True);"  # leaves the group
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)']);"
         f"open({str(marker)!r}, 'w').write(str(p.pid)); time.sleep(600)"
     )
     policy = sandbox.runner_policy(tmp_path / "data", runner_dir)
@@ -231,14 +260,94 @@ def test_stop_ends_the_runner_and_what_it_started(tmp_path):
         time.sleep(0.1)
     child = int(marker.read_text())
 
-    process.stop()
+    assert process.stop() is True and process.group_clean is True
 
-    assert process.poll() is not None
-    for _ in range(50):  # the orphan is reaped by init; give it a moment
-        try:
-            os.kill(child, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.1)
-    with pytest.raises(ProcessLookupError):
-        os.kill(child, 0)
+    assert process.poll() is not None and _wait_dead(child)
+    assert process.stop() is True  # a second stop is harmless
+
+
+def test_waiting_for_the_launcher_ends_when_asked_to_stop(tmp_path, monkeypatch):
+    silent = tmp_path / "silent_launcher.py"
+    silent.write_text("import time; time.sleep(600)")
+    monkeypatch.setattr(sandbox, "launcher_command", lambda policy_fd, status_fd: [sys.executable, str(silent)])
+    process = sandbox.start(sandbox.SandboxPolicy(), [sys.executable], {}, tmp_path)
+    begun = time.monotonic()
+
+    report = process.wait_applied(30, lambda: True)
+
+    assert not report.applied and report.reason == "stopped" and time.monotonic() - begun < 5
+    assert process.stop() is True
+
+
+# --- more of what a hostile runner may not do ---------------------------------------------------------------------------
+
+AF_INET, AF_NETLINK, AF_PACKET, AF_UNIX = 2, 16, 17, 1
+SOCK_STREAM, SOCK_DGRAM, SOCK_RAW = 1, 2, 3
+
+
+@pytest.mark.parametrize("name, family, kind, expected", [
+    ("udp", AF_INET, SOCK_DGRAM, "EPERM"),
+    ("netlink", AF_NETLINK, SOCK_RAW, "EPERM"),
+    ("packet", AF_PACKET, SOCK_RAW, "EPERM"),
+    ("unix", AF_UNIX, SOCK_STREAM, "ok"),  # the one family a runner keeps (a data loader's workers talk over it)
+])
+def test_only_unix_sockets_can_be_opened(run, monkeypatch, tmp_path, name, family, kind, expected):
+    found = _probe(run, monkeypatch, tmp_path, lambda fields: {name: {"kind": "socket", "family": family, "type": kind}})
+    assert found[name] == expected
+
+
+def test_nothing_in_the_runner_folder_can_be_linked_replaced_or_added(run, monkeypatch, tmp_path):
+    def actions(fields):
+        runner = Path(fields["local_model_dir"]).parent
+        return {
+            "link_in_model_out": {"kind": "symlink", "target": "/proc/self/environ", "path": str(runner / "model-out" / "best.pt")},
+            "link_in_runner": {"kind": "symlink", "target": str(runner / "model-out"), "path": str(runner / "alias")},
+            "rename_model_out": {"kind": "rename", "path": str(runner / "model-out"), "to": str(runner / "elsewhere")},
+            "rename_events": {"kind": "rename", "path": str(runner / "events.jsonl"), "to": str(runner / "events.old")},
+            "remove_result": {"kind": "unlink", "path": str(runner / "result.json")},
+            "new_file_in_runner": {"kind": "write", "path": str(runner / "extra.json")},
+            "request_is_read_only": {"kind": "write", "path": str(runner / "request.json")},
+            "tmp_is_free": {"kind": "write", "path": str(runner / "tmp" / "scratch.bin")},
+        }
+
+    found = _probe(run, monkeypatch, tmp_path, actions)
+    for name in ("link_in_model_out", "link_in_runner", "rename_model_out", "rename_events", "remove_result", "new_file_in_runner",
+                 "request_is_read_only"):
+        assert found[name] == "EACCES", name
+    assert found["tmp_is_free"] == "ok"
+
+
+def test_the_runner_inherits_no_descriptor_of_the_worker(run, monkeypatch, tmp_path):
+    found = _probe(run, monkeypatch, tmp_path, lambda fields: {"fds": {"kind": "fds"}})
+    info = json.loads(found["fds"].split(":", 1)[1])
+    assert info["stdin"] == "/dev/null"
+    assert [fd for fd in info["fds"] if fd > 2][:1] in ([], [3])  # at most the descriptor that lists the folder itself
+    assert len(info["fds"]) <= 4
+
+
+# --- the connector refuses a kernel that cannot confine unix sockets ---------------------------------------------------
+
+def test_a_users_computer_needs_landlock_abi_9(monkeypatch):
+    from training_worker.sandbox import linux
+
+    monkeypatch.setattr(linux, "landlock_abi", lambda: 8)
+    assert sandbox.available(connector=False).available is True
+    status = sandbox.available(connector=True)
+    assert status.available is False and "unix sockets" in status.reason
+    monkeypatch.setattr(linux, "landlock_abi", lambda: 9)
+    assert sandbox.available(connector=True).available is True
+
+
+def test_a_connector_run_on_an_older_kernel_is_refused_before_anything_is_downloaded(run, monkeypatch, tmp_path):
+    from training_worker.sandbox import linux
+
+    opener = install_stub(monkeypatch, tmp_path)
+    monkeypatch.setattr(linux, "landlock_abi", lambda: 8)
+    monkeypatch.setenv("FOUNDRY_RUN_DIR", str(tmp_path / "runs"))
+    request, _, _ = run
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(_context(request))
+
+    assert caught.value.safe_message.endswith("Move the run to the cloud.")
+    assert opener.calls == []

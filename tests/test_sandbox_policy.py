@@ -4,16 +4,21 @@
 The Linux behaviour itself (a hostile runner confined by Landlock and seccomp) is in ``test_sandbox_linux.py``.
 """
 
+import json
+import os
 import struct
 import sys
+import threading
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from stub_support import install_stub
+import stub_support
+from stub_support import install_stub, install_unconfined
 from test_stub_runner import _context, run  # noqa: F401 - ``run`` is a fixture shared with the stub tests
 
-from cvf_core.worker.runner import NonRetryable
+from cvf_core.worker.runner import Cancelled, NonRetryable
 from training_worker import runners, sandbox
 from training_worker.handlers import training as training_handler
 from training_worker.runners import ExternalRunner
@@ -25,7 +30,7 @@ CONNECTOR = "This model family cannot run safely on this computer yet, so the ru
 
 def _unavailable(monkeypatch):
     status = sandbox.SandboxStatus(False, "test", "none", reason="no sandbox here")
-    monkeypatch.setattr(sandbox, "available", lambda: status)
+    monkeypatch.setattr(sandbox, "available", lambda connector=False: status)
     monkeypatch.setattr(sandbox, "start", lambda *a, **k: pytest.fail("a runner was started without a sandbox"))
 
 
@@ -79,11 +84,12 @@ def test_a_launcher_that_does_not_report_applied_stops_the_run(run, monkeypatch,
         pid = 1
         returncode = None
 
-        def wait_applied(self, timeout=10.0):
+        def wait_applied(self, timeout=10.0, should_stop=None):
             return sandbox.SandboxReport(False, reason="Landlock ABI 1 is below the required 3")
 
         def stop(self):
             stopped.append(True)
+            return True
 
         def poll(self):
             return None
@@ -165,6 +171,11 @@ def test_io_uring_clone3_and_the_dangerous_calls_are_refused():
     assert {_run_filter(nr) for nr in linux.EPERM_SYSCALLS} == {EPERM}
 
 
+def test_new_sessions_and_groups_and_the_mount_family_are_refused():
+    for nr in (112, 109, 304, 303, 430, 431, 432, 433, 428, 429, 442):  # setsid, setpgid, handle calls, the new mount API
+        assert _run_filter(nr) == EPERM
+
+
 def test_clone_with_a_namespace_flag_is_refused_and_a_thread_clone_is_not():
     assert _run_filter(linux.NR_CLONE, 0x10000000) == EPERM  # CLONE_NEWUSER
     assert _run_filter(linux.NR_CLONE, 0x40000000) == EPERM  # CLONE_NEWNET
@@ -175,3 +186,186 @@ def test_ordinary_calls_are_allowed_and_another_architecture_or_x32_is_killed():
     assert _run_filter(0) == ALLOW and _run_filter(1) == ALLOW and _run_filter(257) == ALLOW  # read, write, openat
     assert _run_filter(0, arch=0x40000028) == linux.SECCOMP_RET_KILL_PROCESS  # AArch64 has other numbers
     assert _run_filter(0x40000000 | 1) == linux.SECCOMP_RET_KILL_PROCESS  # the x32 ABI
+
+
+# --- what the worker checks of a runner's output, with nothing confining the stub -----------------------------------------
+
+MISMATCH = "The training result does not match this run."
+
+
+def _can_link(tmp_path) -> bool:
+    try:
+        os.symlink(str(tmp_path), str(tmp_path / "probe-link"))
+    except (OSError, NotImplementedError):
+        return False
+    return True
+
+
+def _plant(run, monkeypatch, tmp_path, mode, link):
+    if not _can_link(tmp_path):
+        pytest.skip("this account cannot make links")
+    install_stub(monkeypatch, tmp_path, mode=mode)
+    install_unconfined(monkeypatch)
+    wrapped = training_handler.external_request
+    monkeypatch.setattr(training_handler, "external_request", lambda **fields: {**wrapped(**fields), "stub_link": str(link)})
+    return run
+
+
+def test_a_weights_file_that_is_a_link_is_not_published(run, monkeypatch, tmp_path):
+    secret = tmp_path / "worker-secret.bin"
+    secret.write_bytes(b"not the runner's to give")
+    request, blob, settings = _plant(run, monkeypatch, tmp_path, "plant-best", secret)
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(_context(request))
+
+    assert caught.value.safe_message == MISMATCH
+    assert blob.get_size(settings.blob.training_container, request["artifact_key"]) is None
+
+
+def test_an_output_folder_replaced_by_a_link_is_not_published(run, monkeypatch, tmp_path):
+    leak = tmp_path / "leak"
+    leak.mkdir()
+    (leak / "best.pt").write_bytes(b"a file the runner may not read")
+    request, blob, settings = _plant(run, monkeypatch, tmp_path, "plant-model-out", leak)
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(_context(request))
+
+    assert caught.value.safe_message == MISMATCH
+    assert blob.get_size(settings.blob.training_container, request["artifact_key"]) is None
+
+
+def test_a_result_file_that_is_a_link_fails_the_run(run, monkeypatch, tmp_path):
+    request, blob, settings = _plant(run, monkeypatch, tmp_path, "plant-result", tmp_path)
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(_context(request))
+
+    assert caught.value.safe_message == MISMATCH
+    assert blob.get_size(settings.blob.training_container, request["artifact_key"]) is None
+
+
+def test_an_events_file_that_is_a_link_fails_the_run_and_is_never_read(run, monkeypatch, tmp_path):
+    foreign = tmp_path / "foreign.jsonl"
+    foreign.write_text(json.dumps({"timestamp": "2026-01-01T00:00:00Z", "level": "info", "message": "x", "curated": True,
+                                   "percent": 90.0, "epochMetrics": {"epoch": 9, "map5095": 0.9}}) + "\n")
+    request, blob, settings = _plant(run, monkeypatch, tmp_path, "plant-events", foreign)
+    ctx = _context(request)
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(ctx)
+
+    assert caught.value.safe_message == MISMATCH
+    assert not ctx.snapshot()["details"].get("metrics")  # no line of the linked file was read while the run went on
+    assert blob.get_size(settings.blob.training_container, request["artifact_key"]) is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs /dev/zero")
+def test_an_events_file_linked_to_a_device_does_not_hang_the_run(run, monkeypatch, tmp_path):
+    request, _, _ = _plant(run, monkeypatch, tmp_path, "plant-events", "/dev/zero")
+    begun = time.monotonic()
+
+    with pytest.raises(NonRetryable):  # the link fails the run; what matters is that the loop is not stuck reading
+        training_handler.run_training(_context(request))
+
+    assert time.monotonic() - begun < 60
+
+
+def test_one_poll_reads_a_bounded_number_of_bytes(tmp_path):
+    events = tmp_path / "events.jsonl"
+    events.write_bytes(b"x" * (3 * training_handler.MAX_EVENT_BYTES_PER_POLL))  # one endless line
+    state = {}
+
+    training_handler._read_events(events, state)
+
+    assert state["report_offset"] <= training_handler.MAX_EVENT_BYTES_PER_POLL + 70 * 1024
+    training_handler._read_events(events, state)
+    assert state["report_offset"] > training_handler.MAX_EVENT_BYTES_PER_POLL  # the next poll goes on from there
+
+
+def test_a_runner_that_cannot_be_stopped_cleanly_fails_the_run(run, monkeypatch, tmp_path):
+    install_stub(monkeypatch, tmp_path)
+    install_unconfined(monkeypatch)
+    monkeypatch.setattr(stub_support._PlainProcess, "group_clean", False)
+    request, blob, settings = run
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(_context(request))
+
+    assert caught.value.safe_message == "The training run could not be stopped cleanly and was failed."
+    assert blob.get_size(settings.blob.training_container, request["artifact_key"]) is None
+
+
+def test_a_status_that_cannot_be_read_stops_the_runner_and_fails_the_run(run, monkeypatch, tmp_path):
+    install_stub(monkeypatch, tmp_path)
+    stopped = []
+
+    class Broken:
+        pid = 1
+        returncode = None
+
+        def wait_applied(self, timeout=10.0, should_stop=None):
+            raise OSError("select failed")
+
+        def stop(self):
+            stopped.append(True)
+            return True
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(sandbox, "start", lambda *a, **k: Broken())
+    request, _, _ = run
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(_context(request))
+
+    assert caught.value.safe_message == CLOUD and stopped == [True]
+
+
+def test_a_stop_while_the_sandbox_is_being_applied_cancels_the_run(run, monkeypatch, tmp_path):
+    install_stub(monkeypatch, tmp_path)
+    request, _, _ = run
+    cancel = threading.Event()
+    stopped = []
+
+    class Waiting:
+        pid = 1
+        returncode = None
+
+        def wait_applied(self, timeout=10.0, should_stop=None):
+            cancel.set()
+            assert should_stop()  # the handler hands over its own cancel flag
+            return sandbox.SandboxReport(False, reason="stopped")
+
+        def stop(self):
+            stopped.append(True)
+            return True
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(sandbox, "start", lambda *a, **k: Waiting())
+
+    with pytest.raises(Cancelled):
+        training_handler.run_training(_context(request, cancel))
+
+    assert stopped == [True]
+
+
+def test_a_runner_output_folder_with_a_link_inside_is_refused(tmp_path):
+    if not _can_link(tmp_path):
+        pytest.skip("this account cannot make links")
+    work = tmp_path / "runner"
+    (work / "model-out").mkdir(parents=True)
+    (work / "result.json").write_text("{}")
+    (work / "events.jsonl").write_text("")
+    training_handler._check_runner_output(work, "r")  # plain files and folders pass
+    (work / "model-out" / "nested").mkdir()
+    (work / "model-out" / "nested" / "best.pt").write_bytes(b"w")
+    training_handler._check_runner_output(work, "r")
+    os.symlink(str(tmp_path), str(work / "model-out" / "nested" / "link"))
+
+    with pytest.raises(NonRetryable):
+        training_handler._check_runner_output(work, "r")

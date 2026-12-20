@@ -88,17 +88,27 @@ class _PlainProcess:
     def wait(self, timeout=None):
         return self._process.wait(timeout)
 
-    def wait_applied(self, timeout=10.0):
+    group_clean = True
+
+    def wait_applied(self, timeout=10.0, should_stop=None):
         return sandbox.SandboxReport(True, abi=0, net="none")
 
     def stop(self):
         if self._process.poll() is None:
             self._process.kill()
         self._process.wait()
+        return True
 
 
-def _plain_start(policy, argv, env, cwd, launcher_env=None):
-    return _PlainProcess(subprocess.Popen(list(argv), env=dict(env), cwd=str(cwd)))
+def _plain_start(policy, argv, env, cwd, launcher_env=None, output=None):
+    return _PlainProcess(subprocess.Popen(list(argv), env=dict(env), cwd=str(cwd), stdout=output, stderr=subprocess.STDOUT if output else None))
+
+
+def install_unconfined(monkeypatch):
+    """Run the stub with no sandbox at all (tests of the worker's own checks of what a runner leaves behind)."""
+    status = sandbox.SandboxStatus(True, sys.platform, "test-only passthrough")
+    monkeypatch.setattr(sandbox, "available", lambda connector=False: status)
+    monkeypatch.setattr(sandbox, "start", _plain_start)
 
 
 def install_stub(monkeypatch, tmp_path, *, mode: str = "normal", sha256: str | None = None, content: bytes = WEIGHTS_BYTES):
@@ -118,9 +128,7 @@ def install_stub(monkeypatch, tmp_path, *, mode: str = "normal", sha256: str | N
         runners.RUNNERS, "stub", ExternalRunner([sys.executable, "-I", str(code_dir / STUB_PATH.name)], read_paths=[code_dir])
     )
     if not sys.platform.startswith("linux"):
-        status = sandbox.SandboxStatus(True, sys.platform, "test-only passthrough")
-        monkeypatch.setattr(sandbox, "available", lambda: status)
-        monkeypatch.setattr(sandbox, "start", _plain_start)
+        install_unconfined(monkeypatch)
     monkeypatch.setattr(
         training_handler, "external_request", lambda **fields: {**core_external_request(**fields), "stub_mode": mode}
     )

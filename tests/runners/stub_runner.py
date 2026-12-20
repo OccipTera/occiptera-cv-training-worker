@@ -4,7 +4,8 @@ Run as ``python -I stub_runner.py <request.json> <result.json> <events.jsonl>`` 
 the COCO layout the handler staged, writes three epochs of events, a metrics-series document, the documents
 manifest, a 1 KB weights file and the result. The request field ``stub_mode`` (a test adds it) picks a failure:
 ``crash``, ``hang``, ``weights-outside``, ``oversize-line``; ``dump-env`` writes its environment to ``env.json``.
-``probe`` is the hostile mode: it tries each action in the request's ``stub_probe`` (see ``run_probe``), records what the
+``plant-best``, ``plant-model-out``, ``plant-events`` and ``plant-result`` replace a file or folder the worker reads with a link to
+``stub_link`` (a test passes it; they only work where nothing confines the stub). ``probe`` is the hostile mode: it tries each action in the request's ``stub_probe`` (see ``run_probe``), records what the
 operating system answered in ``probe.json`` beside the weights, and then finishes as a normal run.
 """
 
@@ -41,6 +42,26 @@ def run_probe(spec, out_dir):
                 with socket.socket(family, socket.SOCK_STREAM) as sock:
                     sock.settimeout(1)
                     sock.connect(("::1" if action.get("v6") else "127.0.0.1", 9))
+            elif kind == "socket":
+                socket.socket(action["family"], action["type"]).close()
+            elif kind == "symlink":
+                os.symlink(action["target"], action["path"])
+            elif kind == "rename":
+                os.rename(action["path"], action["to"])
+            elif kind == "unlink":
+                os.remove(action["path"])
+            elif kind == "setsid":
+                os.setsid()
+            elif kind == "background":  # leaves a child running after the stub exits
+                import subprocess
+
+                child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+                results[name] = f"ok:{child.pid}"
+                continue
+            elif kind == "fds":
+                fds = sorted(int(entry) for entry in os.listdir("/proc/self/fd"))
+                results[name] = "ok:" + json.dumps({"fds": fds, "stdin": os.readlink("/proc/self/fd/0")})
+                continue
             elif kind == "io_uring":
                 libc = ctypes.CDLL(None, use_errno=True)
                 if libc.syscall(425, 4, ctypes.create_string_buffer(120)) < 0:
@@ -76,6 +97,9 @@ def main() -> int:
     if mode == "dump-env":
         with open(os.path.join(out_dir, "env.json"), "w", encoding="utf-8") as stream:
             json.dump(dict(os.environ), stream)
+    if mode == "plant-events":
+        os.remove(events_file)
+        os.symlink(request["stub_link"], events_file)
     if mode == "probe":
         run_probe(request["stub_probe"], out_dir)
     if mode == "crash":
@@ -113,6 +137,20 @@ def main() -> int:
     with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as stream:
         json.dump({"documents": [{"type": "metrics-series", "file": "metrics-series.json"}]}, stream)
     reported = os.path.abspath(request_file) if mode == "weights-outside" else weights
+    if mode == "plant-best":
+        os.remove(weights)
+        os.symlink(request["stub_link"], weights)
+    if mode == "plant-model-out":
+        import shutil
+
+        shutil.rmtree(out_dir)
+        os.symlink(request["stub_link"], out_dir)  # a folder that holds a best.pt of its own
+    if mode == "plant-result":
+        finish("completed", bestWeightsFile=reported, metrics={"map5095": 0.5})
+        real = result_file + ".real"
+        os.replace(result_file, real)
+        os.symlink(real, result_file)
+        return 0
     finish("completed", bestWeightsFile=reported, metrics={"map5095": 0.5})
     return 0
 
