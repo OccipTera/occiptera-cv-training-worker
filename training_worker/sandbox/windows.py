@@ -43,8 +43,15 @@ GROUP_GONE_SECONDS = 5.0
 READ_EXECUTE = 0x1200A9
 MODIFY = 0x1301BF
 INHERIT_BOTH = 3  # SUB_CONTAINERS_AND_OBJECTS_INHERIT
-WINSTA_MASK = 0x20000 | 0x37F  # READ_CONTROL | WINSTA_ALL_ACCESS: what the spike showed works
-DESKTOP_MASK = 0x20000 | 0x1FF  # READ_CONTROL | DESKTOP_ALL_ACCESS
+# The service's window station and desktop are shared with the runner for the length of its run (owner decision on #310, option A; a
+# private station per run is the follow-up). Only what a process needs to load its libraries and the CUDA driver: no clipboard, no
+# global atoms, no screen reads, no exit-windows, no hooks, no journalling, no writing objects, no desktop switching.
+WINSTA_MASK = 0x20000 | 0x1 | 0x2 | 0x100  # READ_CONTROL | ENUMDESKTOPS | READATTRIBUTES | ENUMERATE
+DESKTOP_MASK = 0x20000 | 0x1 | 0x2 | 0x4 | 0x40  # READ_CONTROL | READOBJECTS | CREATEWINDOW | CREATEMENU | ENUMERATE
+# A runner's folder may not grow past this (the Linux limit, 32 GiB, is per file; Windows has no such limit, so the size is polled).
+DISK_LIMIT_BYTES = 32 * 1024**3
+DISK_POLL_SECONDS = 2.0
+MIN_FREE_BYTES = 2 * 1024**3  # the run is ended when its volume has less free space than this
 
 _lock = threading.Lock()  # one change of the window station's access list at a time
 _api = None
@@ -538,13 +545,18 @@ def _inheritable(handle: int) -> None:
 class WindowsProcess:
     """A runner in an AppContainer, in a job of its own. Has what the handler uses of ``subprocess.Popen``, plus ``stop()``."""
 
-    def __init__(self, process_handle: int, pid: int, job: int, files: list) -> None:
+    def __init__(self, process_handle: int, pid: int, job: int, files: list, watch: Path | None = None) -> None:
         self._process = process_handle
         self._job = job
+        self._guard = threading.Lock()
+        self._done = threading.Event()
+        self.disk_limit_exceeded = False
         self._files = files  # the runner's stdin; kept open until the run ends
         self.pid = pid
         self.group_clean: bool | None = None
         self.mode = MODE
+        if watch is not None:  # last: the watcher reads the fields above
+            threading.Thread(target=self._watch_disk, args=(Path(watch),), name="runner-disk-cap", daemon=True).start()
 
     @property
     def returncode(self) -> int | None:
@@ -575,6 +587,26 @@ class WindowsProcess:
 
         return SandboxReport(True, net="no-network-capability", mode=MODE)
 
+    def _watch_disk(self, folder: Path) -> None:
+        """End the run when its folder holds more than ``DISK_LIMIT_BYTES``, or the volume is nearly full (a file's other data streams are
+        not counted in the folder's size, so the free space is the backstop). Any failure of the watcher ends the run: the cap fails closed."""
+        try:
+            while not self._done.wait(DISK_POLL_SECONDS):
+                too_big = _folder_size(folder, DISK_LIMIT_BYTES) > DISK_LIMIT_BYTES
+                too_full = shutil.disk_usage(folder).free < MIN_FREE_BYTES
+                if too_big or too_full:
+                    break
+            else:
+                return
+            reason = f"wrote more than {DISK_LIMIT_BYTES} bytes" if too_big else "left too little free space on the disk"
+        except Exception as exc:  # noqa: BLE001
+            reason = f"could not be watched ({exc})"
+        self.disk_limit_exceeded = True
+        print(f"[sandbox] runner {self.pid} {reason}; ending it", flush=True)
+        with self._guard:
+            if self._job:
+                api().TerminateJobObject(self._job, 1)
+
     def _active(self) -> int:
         info = _BasicAccounting()
         got = wt.DWORD()
@@ -601,6 +633,11 @@ class WindowsProcess:
         return bool(self.group_clean)
 
     def _release(self) -> None:
+        self._done.set()
+        with self._guard:
+            self._release_handles()
+
+    def _release_handles(self) -> None:
         if self._process is not None:
             self.poll()
             api().CloseHandle(self._process)
@@ -611,6 +648,31 @@ class WindowsProcess:
         for stream in self._files:
             stream.close()
         self._files = []
+
+
+def _folder_size(folder: Path, stop_after: int) -> int:
+    """Bytes of the regular files under ``folder`` (links and junctions are not followed); stops counting past ``stop_after``."""
+    total = 0
+    pending = [str(folder)]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if not (entry.stat(follow_symlinks=False).st_file_attributes & 0x400):  # not a reparse point (junction)
+                                pending.append(entry.path)
+                        else:
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+        if total > stop_after:
+            break
+    return total
 
 
 def start(
@@ -687,7 +749,7 @@ def start(
             raise WindowsSandboxError("starting the runner's thread failed")
         api().CloseHandle(thread)
         thread = None
-        return WindowsProcess(process, info.dwProcessId, job, files)
+        return WindowsProcess(process, info.dwProcessId, job, files, watch=cwd)
     except BaseException:
         if process is not None:
             api().TerminateProcess(process, 1)

@@ -48,10 +48,17 @@ $capSid = $null
 
 try {
     if (Test-Path -LiteralPath $work) { throw "$work already exists." }
-    New-Item -ItemType Directory -Path $work | Out-Null
-    # only SYSTEM, Administrators and the service account may use the scratch folder (ProgramData lets every user add files)
-    & icacls $work /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${ServiceAccount}:(OI)(CI)(M)" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'icacls failed on the scratch folder' }
+    # created already protected (no gap in which a user could add files): only SYSTEM, Administrators and the service account
+    $security = New-Object System.Security.AccessControl.DirectorySecurity
+    $security.SetAccessRuleProtection($true, $false)
+    $inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+    foreach ($entry in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'))) {
+        $sid = New-Object System.Security.Principal.SecurityIdentifier($entry[0])
+        $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $entry[1], $inherit, 'None', 'Allow')))
+    }
+    $security.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($ServiceAccount, 'Modify', $inherit, 'None', 'Allow')))
+    [System.IO.Directory]::CreateDirectory($work, $security) | Out-Null
+    if (@(Get-ChildItem -LiteralPath $work -Force).Count -ne 0) { throw "$work is not empty." }
     New-Item -ItemType Directory -Path (Join-Path $work 'src') | Out-Null
     Copy-Item (Join-Path $repo 'training_worker') (Join-Path $work 'src\training_worker') -Recurse -Exclude '__pycache__'
     Copy-Item (Join-Path $repo 'scripts\check_windows_sandbox.py') $work
@@ -66,7 +73,7 @@ try {
     $str = [IntPtr]::Zero
     [void][Cvf.Cap]::ConvertSidToStringSidW([Runtime.InteropServices.Marshal]::ReadIntPtr($s), [ref]$str)
     $capSid = [Runtime.InteropServices.Marshal]::PtrToStringUni($str)
-    if ($capSid -notmatch '^S-1-15-3-') { throw "Could not derive the capability SID (got: $capSid). Is cvf_core in the role layer?" }
+    if ($capSid -notmatch '^S-1-15-3-') { throw "Could not derive the capability SID (got: $capSid). " }
     Write-Host "== Capability SID (cvfoundryTrainingRunner): $capSid"
     foreach ($folder in @($BaseLayer, $RoleLayer)) {
         if ((& icacls $folder) -match [regex]::Escape($capSid)) { continue }  # already granted (by the connector): leave it as it is
@@ -87,7 +94,7 @@ try {
 
     Write-Host ''
     Write-Host '================ PASTE EVERYTHING FROM HERE ================'
-    Write-Host "Windows: $([Environment]::OSVersion.Version)   Account: $ServiceAccount   script revision: 1"
+    Write-Host "Windows: $([Environment]::OSVersion.Version)   Account: $ServiceAccount   script revision: 2"
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { & nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader }
     if (Test-Path $out) { Get-Content $out } else { Write-Host 'No result file.'; Get-ScheduledTaskInfo -TaskName $taskName | Format-List | Out-String | Write-Host }
     Write-Host '================ TO HERE ================'
@@ -97,6 +104,12 @@ finally {
     Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
     if ($capSid) { foreach ($folder in $granted) { & icacls $folder /remove:g "*$capSid" /T /C 2>&1 | Out-Null } }
-    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
-    Write-Host 'Done: the grant this script added, the task and the scratch folder are removed.'
+    if (Test-Path -LiteralPath $work) {
+        # a junction the service account made must not be followed by the elevated cleanup: remove reparse points first, without following them
+        & cmd.exe /c "dir /s /b /al `"$work`"" 2>$null | ForEach-Object { & cmd.exe /c "rmdir `"$_`" 2>nul || del /f /q `"$_`" 2>nul" | Out-Null }
+        & icacls $work /grant '*S-1-5-32-544:(OI)(CI)F' /T /C /L 2>&1 | Out-Null
+        & cmd.exe /c "rmdir /s /q `"$work`"" 2>&1 | Out-Null
+        if (Test-Path -LiteralPath $work) { Write-Host "NOTE: could not remove $work; delete it by hand from an elevated shell." }
+    }
+Write-Host 'Done: the grant this script added, the task and the scratch folder are removed.'
 }
