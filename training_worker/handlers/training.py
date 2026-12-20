@@ -11,6 +11,7 @@ stays inside the run's output folder.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -108,7 +109,9 @@ def _run_training(ctx: RunContext) -> dict:
     request["task"] = plan.task
     metric_ids = _event_metric_ids(contract, plan.family)
 
-    with tempfile.TemporaryDirectory(prefix=f"train-{run_id}-") as scratch:
+    boundary = None  # Windows: the run's AppContainer, closed when the run ends
+    with contextlib.ExitStack() as cleanup, tempfile.TemporaryDirectory(prefix=f"train-{run_id}-") as scratch:
+        cleanup.callback(lambda: _close_boundary(boundary, run_id))
         scratch_dir = Path(scratch)
         # An external runner works inside ``scratch/runner`` only (it may write there and nowhere else) and reads ``scratch/data``;
         # the Ultralytics runner keeps its layout at the scratch root.
@@ -120,6 +123,14 @@ def _run_training(ctx: RunContext) -> dict:
                 (work_dir / name).mkdir(parents=True, exist_ok=True)
             for name in ("result.json", "events.jsonl"):
                 (work_dir / name).touch()
+            # Windows: the run's own container gets its two folders now, while they are empty, so what is staged inherits the
+            # access. Fail closed (2 of 3): a boundary that cannot be made means the runner is never started.
+            (scratch_dir / "data").mkdir(exist_ok=True)
+            try:
+                boundary = sandbox.prepare_run(run_id, scratch_dir / "data", work_dir)
+            except sandbox.SandboxUnavailableError as exc:
+                print(f"[training {run_id}] sandbox not prepared: {exc}", flush=True)
+                raise NonRetryable(SANDBOX_UNAVAILABLE_CONNECTOR if env_str("FOUNDRY_RUN_DIR") else SANDBOX_UNAVAILABLE) from exc
         request_file = work_dir / "request.json"
         result_file = work_dir / "result.json"
         log_file = work_dir / ("events.jsonl" if runner.external else "worker.log.jsonl")
@@ -178,7 +189,7 @@ def _run_training(ctx: RunContext) -> dict:
                 # Started inside the try, so a cancel or an error right after the launcher reports still stops and cleans up.
                 runner_output = (scratch_dir / "runner-output.log").open("wb")  # what the runner prints; the worker owns it
                 process = _start_sandboxed(
-                    ctx, runner, run_id, request_file, result_file, log_file, work_dir, staged.data_dir, request, runner_output
+                    ctx, runner, run_id, request_file, result_file, log_file, work_dir, staged.data_dir, request, runner_output, boundary
                 )
                 deadline = time.monotonic() + (plan.max_run_seconds or MAX_EXTERNAL_RUN_SECONDS)
             while process.poll() is None:
@@ -275,7 +286,7 @@ def _parse_runner_result(result_file: Path, out_dir: Path):
     return parsed
 
 
-def _start_sandboxed(ctx, runner, run_id: str, request_file, result_file, log_file, work_dir: Path, data_dir: Path, request: dict, output):
+def _start_sandboxed(ctx, runner, run_id: str, request_file, result_file, log_file, work_dir: Path, data_dir: Path, request: dict, output, boundary=None):
     """Start an external runner inside the sandbox; fail closed (2 of 2) unless the launcher reports it applied."""
     policy = sandbox.runner_policy(
         data_dir, work_dir, request.get("base_weights"), getattr(runner, "read_paths", ()), getattr(runner, "shared_memory", False)
@@ -287,7 +298,7 @@ def _start_sandboxed(ctx, runner, run_id: str, request_file, result_file, log_fi
     refused = SANDBOX_UNAVAILABLE_CONNECTOR if env_str("FOUNDRY_RUN_DIR") else SANDBOX_UNAVAILABLE
     begun = time.monotonic()
     try:
-        process = sandbox.start(policy, runner.command(request_file, result_file, log_file), env, work_dir, child_env(), output)
+        process = sandbox.start(policy, runner.command(request_file, result_file, log_file), env, work_dir, child_env(), output, **({'run': boundary} if boundary is not None else {}))
     except sandbox.SandboxUnavailableError as exc:
         print(f"[training {run_id}] sandbox not started: {exc}", flush=True)
         raise NonRetryable(refused) from exc
@@ -307,10 +318,16 @@ def _start_sandboxed(ctx, runner, run_id: str, request_file, result_file, log_fi
         print(f"[training {run_id}] sandbox refused: {report.reason}", flush=True)
         raise NonRetryable(refused)
     print(
-        f"[training {run_id}] sandbox applied abi={report.abi} net={report.net} start_ms={round((time.monotonic() - begun) * 1000)}",
+        f"[training {run_id}] sandbox applied{'' if report.mode is None else f' mode={report.mode}'} abi={report.abi} net={report.net} start_ms={round((time.monotonic() - begun) * 1000)}",
         flush=True,
     )
     return process
+
+
+def _close_boundary(boundary, run_id: str) -> None:
+    """End of a run: remove its AppContainer (Windows). A leftover is also removed when the worker next starts."""
+    if boundary is not None and not boundary.close():
+        print(f"[training {run_id}] the run's container could not be fully removed; it is removed when the worker restarts", flush=True)
 
 
 def _log_runner_output(run_id: str, path: Path, limit: int = 1024) -> None:
@@ -331,6 +348,11 @@ def _log_runner_output(run_id: str, path: Path, limit: int = 1024) -> None:
         print(f"[training {run_id}] the runner's last output:\n{text}", flush=True)
 
 
+def _is_reparse(path) -> bool:
+    """A Windows junction or other reparse point (``os.lstat`` reports a junction as a plain folder)."""
+    return bool(getattr(os.lstat(path), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def _check_runner_output(work_dir: Path, run_id: str) -> None:
     """After the runner is dead: its output folder is a real folder holding plain files and folders, no links of any kind.
 
@@ -340,10 +362,10 @@ def _check_runner_output(work_dir: Path, run_id: str) -> None:
     problem = None
     try:
         root = os.lstat(work_dir / "model-out")
-        if not stat.S_ISDIR(root.st_mode):
+        if not stat.S_ISDIR(root.st_mode) or _is_reparse(work_dir / "model-out"):
             problem = "the output folder is not a folder"
         for name in ("result.json", "events.jsonl"):
-            if problem is None and not stat.S_ISREG(os.lstat(work_dir / name).st_mode):
+            if problem is None and (not stat.S_ISREG(os.lstat(work_dir / name).st_mode) or _is_reparse(work_dir / name)):
                 problem = f"{name} is not a plain file"
         def unreadable(error: OSError) -> None:
             raise error  # a folder that cannot be listed is a folder that was not checked
@@ -353,7 +375,7 @@ def _check_runner_output(work_dir: Path, run_id: str) -> None:
                 break
             for name in (*dirs, *files):
                 mode = os.lstat(os.path.join(folder, name)).st_mode
-                if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)) or _is_reparse(os.path.join(folder, name)):
                     problem = "the output folder holds a link or a special file"
                     break
     except OSError:

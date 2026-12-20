@@ -5,11 +5,13 @@
 not start the runner, and a process whose launcher did not report ``applied`` must be stopped (the handler does both).
 
 On Linux the runner is started through ``launch.py``, which applies resource limits, ``no_new_privs``, Landlock and a seccomp
-filter (``linux.py``) and then executes the runner. Windows has no launcher yet, so ``available()`` is false there.
+filter (``linux.py``) and then executes the runner. On Windows the runner is created in a per-run AppContainer and a nested job
+object (``windows.py``); ``prepare_run()`` sets that boundary up before the run's folders are filled.
 """
 
 from __future__ import annotations
 
+import ctypes
 import glob
 import json
 import os
@@ -24,7 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 __all__ = [
-    "SandboxPolicy", "SandboxReport", "SandboxStatus", "SandboxUnavailableError", "SandboxedProcess", "available", "runner_policy", "start",
+    "SandboxPolicy", "SandboxReport", "SandboxStatus", "SandboxUnavailableError", "SandboxedProcess", "available", "prepare_run",
+    "remove_leftovers", "runner_policy", "start",
 ]
 
 LAUNCHER_SCRIPT = Path(__file__).with_name("launch.py")
@@ -65,7 +68,7 @@ class SandboxStatus:
 
     def line(self) -> str:
         if self.available:
-            return f"sandbox available platform={self.platform} mode={self.mode} abi={self.abi}"
+            return f"sandbox available platform={self.platform} mode={self.mode}" + ("" if self.abi is None else f" abi={self.abi}")
         return f"sandbox unavailable platform={self.platform} reason={self.reason}"
 
 
@@ -77,18 +80,26 @@ class SandboxReport:
     abi: int | None = None
     net: str | None = None
     reason: str | None = None
+    mode: str | None = None  # Windows: "appcontainer"
 
 
 def available(connector: bool = False) -> SandboxStatus:
     """Whether a runner can be confined on this machine. Applies nothing to this process.
 
-    On a user's own computer (``connector``) it is never available yet: the sandbox does not stop a runner from connecting to
+    On a user's own Linux computer (``connector``) it is never available yet: the sandbox does not stop a runner from connecting to
     the pathname unix sockets of the user's session (the Docker socket, D-Bus, ssh-agent, a local resolver), so there an
     external runner is refused (fail closed) until that right is handled and tried on a kernel that has it. The cloud image
     has no such sockets and keeps the Landlock ABI 3 minimum.
     """
     if _unsafe:
         return SandboxStatus(False, sys.platform, "none", reason=_unsafe)
+    if sys.platform == "win32":
+        from training_worker.sandbox import windows
+
+        reason = windows.unavailable_reason()
+        if reason:
+            return SandboxStatus(False, "windows", "none", reason=reason)
+        return SandboxStatus(True, "windows", windows.MODE)
     if not sys.platform.startswith("linux"):
         return SandboxStatus(False, sys.platform, "none", reason="there is no launcher for this platform yet")
     from training_worker.sandbox import linux
@@ -159,6 +170,41 @@ def shm_cleanup(before: set[str] | None) -> bool:
         if os.path.lexists(path):
             clean = False
     return clean
+
+
+def remove_leftovers() -> int:
+    """At worker start: remove what a crashed run left behind (Windows: container profiles and window-station entries). Never raises."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        from training_worker.sandbox import windows
+
+        return windows.remove_leftovers()
+    except Exception as exc:  # noqa: BLE001 - a start-up chore must not stop the worker
+        print(f"[training worker] could not remove leftover runner containers: {type(exc).__name__}", flush=True)
+        return 0
+
+
+def prepare_run(run_id: str, data_dir: Path, runner_dir: Path):
+    """Set up the boundary of one run before anything is staged: Windows creates the run's AppContainer and gives it ``data_dir``
+    (read) and ``runner_dir`` (modify) through inheritable entries, so every file made there later has them. Both folders must exist
+    (what is already in them gets the entries too). Elsewhere there is nothing to prepare and the answer is None. The caller passes the result to ``start()`` and calls
+    ``close()`` on it when the run ends. Raises :class:`SandboxUnavailableError` when the boundary cannot be made.
+    """
+    if sys.platform != "win32":
+        return None
+    from training_worker.sandbox import windows
+
+    boundary = None
+    try:
+        boundary = windows.RunBoundary(run_id)
+        boundary.grant_read(data_dir)
+        boundary.grant_modify(runner_dir)
+    except (windows.WindowsSandboxError, OSError, ValueError, TypeError, ctypes.ArgumentError) as exc:
+        if boundary is not None:
+            boundary.close()
+        raise SandboxUnavailableError(f"could not set up the run's container: {exc}") from exc
+    return boundary
 
 
 def runner_policy(
@@ -348,13 +394,26 @@ def start(
     cwd: str | Path,
     launcher_env: Mapping[str, str] | None = None,
     output=None,
-) -> SandboxedProcess:
+    run=None,
+):
     """Start ``argv`` inside the sandbox. The caller must still check ``wait_applied()`` and ``stop()`` on anything but applied.
 
     The runner's standard input is ``/dev/null`` and its standard output and error go to ``output`` (a file the caller owns and
     keeps) or to ``/dev/null``: it never inherits the worker's own descriptors. ``env`` is the runner's environment; ``launcher_env`` is what the launcher itself starts with (it is our own code and is
     replaced by the runner at the ``execve``). Raises :class:`SandboxUnavailableError` where there is no launcher.
+
+    On Windows ``run`` is what ``prepare_run()`` returned (required); the policy's paths are not applied one by one there, the run
+    folders were granted by ``prepare_run()`` and the layers and weights by the connector's capability.
     """
+    if sys.platform == "win32":
+        from training_worker.sandbox import windows
+
+        if run is None:
+            raise SandboxUnavailableError("the run's container was not prepared")
+        try:
+            return windows.start(run, argv, env, cwd, output)
+        except (windows.WindowsSandboxError, OSError, ValueError, TypeError, ctypes.ArgumentError) as exc:
+            raise SandboxUnavailableError(f"could not start the runner in its container: {exc}") from exc
     if not sys.platform.startswith("linux"):
         raise SandboxUnavailableError("there is no launcher for this platform yet")
     message = json.dumps({

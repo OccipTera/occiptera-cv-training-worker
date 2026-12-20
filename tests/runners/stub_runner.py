@@ -19,6 +19,8 @@ import time
 def _errno_name(exc):
     import errno
 
+    if getattr(exc, "winerror", None):  # Windows: the Win32 or Winsock error, e.g. 10013 (WSAEACCES) or 5 (access denied)
+        return f"WIN{exc.winerror}"
     return errno.errorcode.get(exc.errno, str(exc.errno)) if exc.errno else type(exc).__name__
 
 
@@ -41,7 +43,7 @@ def run_probe(spec, out_dir):
                 family = socket.AF_INET6 if action.get("v6") else socket.AF_INET
                 with socket.socket(family, socket.SOCK_STREAM) as sock:
                     sock.settimeout(1)
-                    sock.connect(("::1" if action.get("v6") else "127.0.0.1", 9))
+                    sock.connect((action.get("host") or ("::1" if action.get("v6") else "127.0.0.1"), action.get("port", 9)))
             elif kind == "socket":
                 socket.socket(action["family"], action["type"]).close()
             elif kind == "symlink":
@@ -67,6 +69,13 @@ def run_probe(spec, out_dir):
                     archive.add(action["path"], arcname="member.bin")
                 with tarfile.open(action["to"] + ".tar") as archive:
                     archive.extractall(action["to"])
+            elif kind == "openprocess":  # Windows: open another process (the worker) to read its memory
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.OpenProcess.restype = ctypes.c_void_p
+                handle = kernel32.OpenProcess(0x0410, False, action["pid"])  # QUERY_INFORMATION | VM_READ
+                if not handle:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
             elif kind == "setsid":
                 os.setsid()
             elif kind == "background":  # leaves a child running after the stub exits
