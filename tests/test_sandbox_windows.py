@@ -415,3 +415,77 @@ def test_a_junction_in_the_output_folder_is_refused(tmp_path):
 
     os.rmdir(work / "model-out" / "link")
     training_handler._check_runner_output(work, "run-1")  # without the junction it passes
+
+
+# --- the shared window station (option A of #310): narrow access, and nothing left behind -----------------------------------------
+
+
+def test_the_window_station_masks_leave_out_what_a_runner_does_not_need():
+    # winuser.h: WINSTA_ACCESSCLIPBOARD 0x4, CREATEDESKTOP 0x8, WRITEATTRIBUTES 0x10, ACCESSGLOBALATOMS 0x20, EXITWINDOWS 0x40, READSCREEN 0x200
+    assert windows.WINSTA_MASK & (0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x200) == 0
+    # DESKTOP_HOOKCONTROL 0x8, JOURNALRECORD 0x10, JOURNALPLAYBACK 0x20, WRITEOBJECTS 0x80, SWITCHDESKTOP 0x100
+    assert windows.DESKTOP_MASK & (0x8 | 0x10 | 0x20 | 0x80 | 0x100) == 0
+
+
+def test_closing_a_boundary_removes_its_window_station_and_desktop_access():
+    boundary = windows.RunBoundary("acl-run")
+    sid_text = str(boundary.sid)
+    try:
+        assert sid_text in _desktop_acl_text()  # the grant is there while the run lives
+    finally:
+        assert boundary.close() is True
+    assert sid_text not in _desktop_acl_text()
+    assert windows._find_mapping(windows.profile_name("acl-run")) is None
+    assert boundary.close() is True  # twice is fine
+
+
+def test_a_grant_that_fails_half_way_is_revoked_and_the_profile_removed(monkeypatch):
+    real = windows.set_desktop_access
+
+    def grant_then_fail(sid, allow):
+        real(sid, allow)
+        if allow:
+            raise windows.WindowsSandboxError("simulated failure after the grant")
+
+    monkeypatch.setattr(windows, "set_desktop_access", grant_then_fail)
+    before = _desktop_acl_text()
+    with pytest.raises(windows.WindowsSandboxError):
+        windows.RunBoundary("half-run")
+    monkeypatch.undo()
+    assert _desktop_acl_text() == before
+    assert windows._find_mapping(windows.profile_name("half-run")) is None
+
+
+def test_the_leftovers_sweep_also_removes_the_window_station_access_of_a_crashed_run():
+    boundary = windows.RunBoundary("crashed-acl-run")  # never closed: a worker died here
+    sid_text = str(boundary.sid)
+    assert sid_text in _desktop_acl_text()
+    assert sandbox.remove_leftovers() >= 1
+    assert sid_text not in _desktop_acl_text()
+    boundary.sid = None
+
+
+def test_a_runner_that_fills_its_folder_past_the_limit_is_ended(tmp_path, confined_python, monkeypatch):
+    monkeypatch.setattr(windows, "DISK_LIMIT_BYTES", 1024 * 1024)
+    monkeypatch.setattr(windows, "DISK_POLL_SECONDS", 0.2)
+    work = tmp_path / "work"
+    (work / "data").mkdir(parents=True)
+    (work / "runner").mkdir()
+    boundary = sandbox.prepare_run("disk-run", work / "data", work / "runner")
+    script = work / "runner" / "fill.py"
+    script.write_text(
+        "import time\n"
+        "with open('big.bin', 'wb') as f:\n"
+        "    for _ in range(64):\n"
+        "        f.write(b'x' * 65536); f.flush()\n"
+        "time.sleep(60)\n"
+    )
+    process = None
+    try:
+        process = sandbox.start(sandbox.SandboxPolicy(), [str(confined_python), "-I", str(script)], {}, work / "runner", run=boundary)
+        assert process.wait(30) != 0  # ended by the cap long before its 60 s sleep
+        assert process.disk_limit_exceeded is True
+    finally:
+        if process is not None:
+            process.stop()
+        boundary.close()

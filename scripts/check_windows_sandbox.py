@@ -50,6 +50,23 @@ json.dump(found, open(sys.argv[2], "w"))
 """
 
 
+def load_sandbox(worker_source: Path):
+    """Import ``training_worker.sandbox`` without running ``training_worker/__init__.py``.
+
+    The package's ``__init__`` imports ``cvf_core``, which the bundle ships only inside its encrypted code layer, so it is not in the
+    base or role layer and not on this machine's path. The sandbox modules need nothing of it (only the standard library), so a bare
+    parent package is registered instead of running the real one.
+    """
+    import types
+
+    package = types.ModuleType("training_worker")
+    package.__path__ = [str(worker_source / "training_worker")]
+    sys.modules["training_worker"] = package
+    from training_worker import sandbox
+
+    return sandbox
+
+
 def run_in_sandbox(sandbox, name: str, files: dict[str, str], argv_for, env, work: Path, timeout: int):
     """Prepare a run's container, write ``files`` into its runner folder, start ``argv_for(runner_dir)`` in it and wait.
 
@@ -83,8 +100,7 @@ def main() -> int:
     parser.add_argument("--role-layer", required=True)
     parser.add_argument("--work", required=True)
     args = parser.parse_args()
-    sys.path.insert(0, args.worker_source)
-    from training_worker import sandbox
+    sandbox = load_sandbox(Path(args.worker_source))
 
     work = Path(args.work)
     runs = work / "runs"
