@@ -25,6 +25,9 @@ def announce_sandbox() -> None:
     from cvf_core.worker.envconfig import env_str
     from training_worker import sandbox
 
+    removed = sandbox.remove_leftovers()  # a crashed run's container profile (Windows); nothing elsewhere
+    if removed:
+        print(f"[training worker] removed {removed} runner container(s) a crashed run left behind", flush=True)
     print(f"[training worker] {sandbox.available(connector=bool(env_str("FOUNDRY_RUN_DIR"))).line()}", flush=True)
 
 

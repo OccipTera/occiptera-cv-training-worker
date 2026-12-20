@@ -100,7 +100,7 @@ class _PlainProcess:
         return True
 
 
-def _plain_start(policy, argv, env, cwd, launcher_env=None, output=None):
+def _plain_start(policy, argv, env, cwd, launcher_env=None, output=None, run=None):
     return _PlainProcess(subprocess.Popen(list(argv), env=dict(env), cwd=str(cwd), stdout=output, stderr=subprocess.STDOUT if output else None))
 
 
@@ -110,12 +110,18 @@ def install_unconfined(monkeypatch):
     refused = sandbox.SandboxStatus(False, sys.platform, "none", reason="marked unsafe")
     monkeypatch.setattr(sandbox, "available", lambda connector=False: refused if sandbox._unsafe else status)
     monkeypatch.setattr(sandbox, "start", _plain_start)
+    monkeypatch.setattr(sandbox, "prepare_run", lambda run_id, data_dir, runner_dir: None)
 
 
 def install_stub(
-    monkeypatch, tmp_path, *, mode: str = "normal", sha256: str | None = None, content: bytes = WEIGHTS_BYTES, shared_memory: bool = False
+    monkeypatch, tmp_path, *, mode: str = "normal", sha256: str | None = None, content: bytes = WEIGHTS_BYTES, shared_memory: bool = False,
+    confined_python: Path | None = None,
 ):
-    """Register the stub family and runner in the handler; returns the opener that serves the weights."""
+    """Register the stub family and runner in the handler; returns the opener that serves the weights.
+
+    ``confined_python``: on Windows, the interpreter (a copy the test granted to the runner capability) to run the stub with inside the
+    real AppContainer; without it a non-Linux test runs the stub unconfined.
+    """
     contract = stub_contract()
     catalog = stub_catalog(contract) if sha256 is None else stub_catalog(contract, sha256)
     opener = FakeOpener(content)
@@ -128,9 +134,9 @@ def install_stub(
     code_dir.mkdir(exist_ok=True)
     shutil.copy2(STUB_PATH, code_dir / STUB_PATH.name)
     monkeypatch.setitem(
-        runners.RUNNERS, "stub", ExternalRunner([sys.executable, "-I", str(code_dir / STUB_PATH.name)], read_paths=[code_dir], shared_memory=shared_memory)
+        runners.RUNNERS, "stub", ExternalRunner([str(confined_python or sys.executable), "-I", str(code_dir / STUB_PATH.name)], read_paths=[code_dir], shared_memory=shared_memory)
     )
-    if not sys.platform.startswith("linux"):
+    if not sys.platform.startswith("linux") and confined_python is None:
         install_unconfined(monkeypatch)
     monkeypatch.setattr(
         training_handler, "external_request", lambda **fields: {**core_external_request(**fields), "stub_mode": mode}

@@ -5,7 +5,7 @@ testpaths = ["tests"]
 pythonpath = [".", "training_worker"]
 markers = [
     "slow: a real training run; the default run deselects it",
-    "sandbox: needs a Linux kernel with Landlock; it applies the real sandbox to a stub runner (skipped elsewhere)",
+    "sandbox: applies the real sandbox to a stub runner (Landlock on Linux, an AppContainer on Windows; skipped elsewhere)",
 ]
 addopts = "-m 'not slow'"
 
