@@ -96,6 +96,9 @@ def _run_training(ctx: RunContext) -> dict:
         print(f"[training {run_id}] {exc}", flush=True)
         raise NonRetryable(UNSUPPORTED_FAMILY) from exc
     runner = plan.runner
+    if runner.external and not env_str("FOUNDRY_RUN_DIR") and isinstance(request.get("source_video"), dict):
+        # In the cloud the worker fetches the video itself; a path a message carries is never cut into a runner's data.
+        request["source_video"] = {key: value for key, value in request["source_video"].items() if key != "local_path"}
     if runner.external:
         # Fail closed (1 of 2): an external runner never starts on a machine that cannot confine it, and nothing is downloaded first.
         status = sandbox.available(connector=bool(env_str("FOUNDRY_RUN_DIR")))
@@ -156,29 +159,28 @@ def _run_training(ctx: RunContext) -> dict:
 
         ctx.report("training", 0.0)
         ctx.check_cancel()
-        if runner.external:
-            runner_output = (scratch_dir / "runner-output.log").open("wb")  # what the runner prints; the worker owns it
-            shm_before = sandbox.shm_snapshot()
-            try:
-                process = _start_sandboxed(
-                    ctx, runner, run_id, request_file, result_file, log_file, work_dir, staged.data_dir, request, runner_output
-                )
-            except BaseException:
-                runner_output.close()
-                raise
-            deadline = time.monotonic() + (plan.max_run_seconds or MAX_EXTERNAL_RUN_SECONDS)
-        else:
+        process = None
+        deadline = None
+        runner_output = None
+        shm_before = sandbox.shm_snapshot() if runner.external and getattr(runner, "shared_memory", False) else None
+        if not runner.external:
             process = subprocess.Popen(
                 runner.command(request_file, result_file, log_file),
                 env=runner.environment(child_env()),
                 start_new_session=os.name != "nt",
             )
-            deadline = None
         tail_state = {"offset": 0, "seq": 0}
         metrics: list[dict] = []
         percent = 0.0
         stop_at = None
         try:
+            if runner.external:
+                # Started inside the try, so a cancel or an error right after the launcher reports still stops and cleans up.
+                runner_output = (scratch_dir / "runner-output.log").open("wb")  # what the runner prints; the worker owns it
+                process = _start_sandboxed(
+                    ctx, runner, run_id, request_file, result_file, log_file, work_dir, staged.data_dir, request, runner_output
+                )
+                deadline = time.monotonic() + (plan.max_run_seconds or MAX_EXTERNAL_RUN_SECONDS)
             while process.poll() is None:
                 if ctx.cancelled:
                     _stop(process, graceful=True)
@@ -199,21 +201,25 @@ def _run_training(ctx: RunContext) -> dict:
         finally:
             if runner.external:
                 # Always end the whole group, also when the leader exited on its own: a child it left behind must not outlive the run.
-                process.stop()
-                runner_output.close()
+                if process is not None:
+                    process.stop()
+                if runner_output is not None:
+                    runner_output.close()
                 # Nothing the runner left in the shared memory folder may reach the next run (or be linked into its output).
                 shm_clean = sandbox.shm_cleanup(shm_before)
-                if process.returncode not in (0, None):
+                if not shm_clean:  # sticky: this worker runs no further external runner until it is restarted
+                    sandbox.mark_unsafe("shared memory left by a runner could not be removed")
+                    print(f"[training {run_id}] files the runner left in shared memory could not be removed", flush=True)
+                if process is not None and process.returncode not in (0, None):
                     _log_runner_output(run_id, scratch_dir / "runner-output.log")
+                if not shm_clean:
+                    raise NonRetryable(RUNNER_NOT_STOPPED)  # replaces a cancel or an error: a failed cleanup is not hidden
             elif process.poll() is None:
                 _stop(process)
 
         if ctx.cancelled:
             raise Cancelled()
         if runner.external:
-            if not shm_clean:
-                print(f"[training {run_id}] files the runner left in shared memory could not be removed", flush=True)
-                raise NonRetryable(RUNNER_NOT_STOPPED)
             if not process.group_clean:
                 print(f"[training {run_id}] a process of the runner could not be stopped", flush=True)
                 raise NonRetryable(RUNNER_NOT_STOPPED)
@@ -271,7 +277,9 @@ def _parse_runner_result(result_file: Path, out_dir: Path):
 
 def _start_sandboxed(ctx, runner, run_id: str, request_file, result_file, log_file, work_dir: Path, data_dir: Path, request: dict, output):
     """Start an external runner inside the sandbox; fail closed (2 of 2) unless the launcher reports it applied."""
-    policy = sandbox.runner_policy(data_dir, work_dir, request.get("base_weights"), getattr(runner, "read_paths", ()))
+    policy = sandbox.runner_policy(
+        data_dir, work_dir, request.get("base_weights"), getattr(runner, "read_paths", ()), getattr(runner, "shared_memory", False)
+    )
     env = runner.environment(child_env())
     for name in ("TMPDIR", "TMP", "TEMP"):
         env[name] = str(work_dir / "tmp")

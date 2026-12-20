@@ -39,9 +39,9 @@ def _a_sandbox_is_here():
     assert status.available, f"these tests need Landlock ABI 3 or later: {status.reason}"
 
 
-def _probe(run, monkeypatch, tmp_path, actions, capsys=None):
+def _probe(run, monkeypatch, tmp_path, actions, shared_memory=False):
     """Run the stub in probe mode and return what it recorded, keyed like ``actions``."""
-    install_stub(monkeypatch, tmp_path, mode="probe")
+    install_stub(monkeypatch, tmp_path, mode="probe", shared_memory=shared_memory)
     request, _, _ = run
     ctx = _context(request)
     recorded = {}
@@ -338,11 +338,11 @@ def test_nothing_a_runner_leaves_in_shared_memory_reaches_the_next_run(run, monk
         first = _probe(run, monkeypatch, tmp_path, lambda fields: {
             "leave_file": {"kind": "write", "path": str(leftover)},
             "leave_dir_entry": {"kind": "write", "path": str(SHM / "cvf-test-leftover-2")},
-        })
+        }, shared_memory=True)
         assert first["leave_file"] == "ok"
         assert not leftover.exists() and not (SHM / "cvf-test-leftover-2").exists()  # removed after the first run
         assert before.exists()  # what was there before is not touched
-        second = _probe(run, monkeypatch, tmp_path, lambda fields: {"find": {"kind": "read", "path": str(leftover)}})
+        second = _probe(run, monkeypatch, tmp_path, lambda fields: {"find": {"kind": "read", "path": str(leftover)}}, shared_memory=True)
         assert second["find"] == "ENOENT"
     finally:
         for path in (before, leftover, leftover_dir, SHM / "cvf-test-leftover-2"):
@@ -356,11 +356,40 @@ def test_a_file_in_shared_memory_cannot_be_linked_or_renamed_into_the_output(run
         found = _probe(run, monkeypatch, tmp_path, lambda fields: {
             "hard_link": {"kind": "link", "path": str(foreign), "to": str(Path(fields["local_model_dir"]) / "stolen.bin")},
             "rename": {"kind": "rename", "path": str(foreign), "to": str(Path(fields["local_model_dir"]) / "stolen2.bin")},
-        })
+        }, shared_memory=True)
     finally:
         foreign.unlink(missing_ok=True)
     assert found["hard_link"] in ("EXDEV", "EACCES", "EPERM")
     assert found["rename"] in ("EXDEV", "EACCES", "EPERM")
+
+
+def test_a_runner_has_no_shared_memory_unless_its_family_asks_for_it(run, monkeypatch, tmp_path):
+    found = _probe(run, monkeypatch, tmp_path, lambda fields: {
+        "write": {"kind": "write", "path": str(SHM / "cvf-test-not-granted")},
+        "list": {"kind": "read", "path": str(SHM)},
+    })
+    assert found["write"] == "EACCES"
+    assert not (SHM / "cvf-test-not-granted").exists()
+
+
+def test_folders_with_no_read_or_no_permission_left_in_shared_memory_are_still_removed(run, monkeypatch, tmp_path):
+    base = SHM / "cvf-test-closed"
+    try:
+        found = _probe(run, monkeypatch, tmp_path, lambda fields: {
+            "closed": {"kind": "mkdir", "path": str(base), "mode": 0o300},  # may be written to, not listed
+            "inner_file": {"kind": "write", "path": str(base / "file")},
+            "inner_dir": {"kind": "mkdir", "path": str(base / "sealed"), "mode": 0},
+            "mode_zero": {"kind": "mkdir", "path": str(SHM / "cvf-test-zero"), "mode": 0},
+        }, shared_memory=True)
+        assert found["closed"] == "ok" and found["inner_file"] == "ok" and found["mode_zero"] == "ok"
+        assert not base.exists() and not (SHM / "cvf-test-zero").exists()
+    finally:
+        for path in (base / "sealed", base, SHM / "cvf-test-zero"):
+            try:
+                path.chmod(0o700)
+                path.rmdir() if path.is_dir() else None
+            except OSError:
+                pass
 
 
 def test_file_modes_and_owners_cannot_be_changed_but_copying_and_unpacking_work(run, monkeypatch, tmp_path):
@@ -369,6 +398,7 @@ def test_file_modes_and_owners_cannot_be_changed_but_copying_and_unpacking_work(
         return {
             "chmod_own_file": {"kind": "chmod", "path": str(Path(fields["local_data_dir"]) / "annotations" / "instances_train.json"), "mode": 0},
             "chmod_tmp": {"kind": "chmod", "path": str(tmp), "mode": 0o700},
+            "fchmod_like": {"kind": "chmod", "path": "/proc/self/fd/0", "mode": 0o700},
             "write_source": {"kind": "write", "path": str(tmp / "source.bin")},
             "copy": {"kind": "copy2", "path": str(tmp / "source.bin"), "to": str(tmp / "copy.bin")},
             "tar": {"kind": "tar", "path": str(tmp / "source.bin"), "to": str(tmp / "unpacked")},

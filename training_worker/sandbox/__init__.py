@@ -14,8 +14,8 @@ import glob
 import json
 import os
 import select
-import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -38,7 +38,7 @@ SYSTEM_READ = (
     "/etc/nsswitch.conf",
 )
 RUNNER_WRITABLE = ("model-out", "tmp", "home", "result.json", "events.jsonl")
-SYSTEM_READ_WRITE = ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/shm")
+SYSTEM_READ_WRITE = ("/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom")
 
 
 class SandboxUnavailableError(RuntimeError):
@@ -87,6 +87,8 @@ def available(connector: bool = False) -> SandboxStatus:
     external runner is refused (fail closed) until that right is handled and tried on a kernel that has it. The cloud image
     has no such sockets and keeps the Landlock ABI 3 minimum.
     """
+    if _unsafe:
+        return SandboxStatus(False, sys.platform, "none", reason=_unsafe)
     if not sys.platform.startswith("linux"):
         return SandboxStatus(False, sys.platform, "none", reason="there is no launcher for this platform yet")
     from training_worker.sandbox import linux
@@ -103,6 +105,13 @@ def available(connector: bool = False) -> SandboxStatus:
 
 
 SHM_DIR = "/dev/shm"
+_unsafe: str | None = None  # set when a run left something this worker could not clean up; see mark_unsafe()
+
+
+def mark_unsafe(reason: str) -> None:
+    """From now on this worker runs no external runner (``available()`` is false) until it is restarted. Never reset in code."""
+    global _unsafe
+    _unsafe = reason
 
 
 def shm_snapshot() -> set[str] | None:
@@ -113,28 +122,38 @@ def shm_snapshot() -> set[str] | None:
         return None
 
 
+def _remove(path: str) -> None:
+    """Remove ``path`` without following links. A folder the runner made unreadable (mode 0 or 0300) gets its owner rights back first."""
+    mode = os.lstat(path).st_mode
+    if stat.S_ISDIR(mode):
+        os.chmod(path, mode | 0o700)
+        for name in os.listdir(path):
+            _remove(os.path.join(path, name))
+        os.rmdir(path)
+    else:
+        os.unlink(path)
+
+
 def shm_cleanup(before: set[str] | None) -> bool:
     """Remove every name in /dev/shm that was not there before the run (whatever the runner left or linked there).
 
-    Call it after the runner's group is dead. Returns False when something could not be removed (the run must then fail):
-    a leftover must never reach the next run. Never follows a link.
+    Call it after the runner's group is dead. Returns False when something could not be removed: the run must then fail and
+    the worker must stop running external runners (``mark_unsafe``), because a leftover must never reach another run. A
+    ``before`` of None means the run had no shared memory and nothing is checked.
     """
     if before is None:
         return True
-    clean = True
     try:
         names = os.listdir(SHM_DIR)
     except OSError:
         return False
+    clean = True
     for name in names:
         if name in before:
             continue
         path = os.path.join(SHM_DIR, name)
         try:
-            if os.path.isdir(path) and not os.path.islink(path):
-                shutil.rmtree(path)
-            else:
-                os.unlink(path)
+            _remove(path)
         except OSError:
             clean = False
         if os.path.lexists(path):
@@ -143,7 +162,11 @@ def shm_cleanup(before: set[str] | None) -> bool:
 
 
 def runner_policy(
-    data_dir: Path, runner_dir: Path, base_weights: str | None = None, read_paths: Sequence[str | Path] = ()
+    data_dir: Path,
+    runner_dir: Path,
+    base_weights: str | None = None,
+    read_paths: Sequence[str | Path] = (),
+    shared_memory: bool = False,
 ) -> SandboxPolicy:
     """The Linux allow-list of decision 7 for one run: its data (read), its output folders (read, write), system libraries.
 
@@ -158,7 +181,7 @@ def runner_policy(
     return SandboxPolicy(
         read_exec=(*SYSTEM_READ_EXEC, sys.base_prefix, *(str(path) for path in read_paths)),
         read=tuple(read),
-        read_write=tuple(str(runner_dir / name) for name in RUNNER_WRITABLE) + SYSTEM_READ_WRITE,
+        read_write=tuple(str(runner_dir / name) for name in RUNNER_WRITABLE) + SYSTEM_READ_WRITE + ((SHM_DIR,) if shared_memory else ()),
         devices=tuple(sorted(glob.glob("/dev/nvidia*"))),
     )
 

@@ -50,6 +50,8 @@ def run_probe(spec, out_dir):
                 os.rename(action["path"], action["to"])
             elif kind == "unlink":
                 os.remove(action["path"])
+            elif kind == "mkdir":
+                os.mkdir(action["path"], action["mode"])
             elif kind == "link":
                 os.link(action["path"], action["to"])
             elif kind == "chmod":

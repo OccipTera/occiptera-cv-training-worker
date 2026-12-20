@@ -393,3 +393,47 @@ def test_a_failed_runners_output_is_logged_without_control_characters(tmp_path, 
     text = capsys.readouterr().out
     assert "\x1b" not in text and "\x07" not in text
     assert all(line.startswith(("[training r1]", "  runner> ")) for line in text.splitlines())
+
+
+def _failing_cleanup(monkeypatch):
+    monkeypatch.setattr(sandbox, "shm_cleanup", lambda before: False)
+
+
+def test_a_cleanup_that_fails_fails_the_run_and_no_external_runner_starts_again(run, monkeypatch, tmp_path):
+    install_stub(monkeypatch, tmp_path)
+    _failing_cleanup(monkeypatch)
+    request, _, _ = run
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(_context(request))
+
+    assert caught.value.safe_message == "The training run could not be stopped cleanly and was failed."
+    assert sandbox.available().available is False  # sticky: the worker refuses until it is restarted
+    started = []
+    monkeypatch.setattr(sandbox, "start", lambda *a, **k: started.append(1))
+    with pytest.raises(NonRetryable) as again:
+        training_handler.run_training(_context(request))
+    assert again.value.safe_message == CLOUD and started == []
+
+
+def test_a_cleanup_that_fails_after_a_cancel_still_fails_the_run(run, monkeypatch, tmp_path):
+    install_stub(monkeypatch, tmp_path, mode="hang")
+    _failing_cleanup(monkeypatch)
+    request, _, _ = run
+    cancel = threading.Event()
+    threading.Timer(2.0, cancel.set).start()
+
+    with pytest.raises(NonRetryable):  # not Cancelled: the leftover is not hidden behind the cancel
+        training_handler.run_training(_context(request, cancel))
+
+    assert sandbox.available().available is False
+
+
+def test_a_message_cannot_point_the_runner_at_a_video_of_its_own_choosing(run, monkeypatch, tmp_path):
+    install_stub(monkeypatch, tmp_path)
+    request, _, _ = run
+    request["source_video"] = {**request["source_video"], "local_path": str(tmp_path / "somewhere" / "else.mp4")}
+
+    result = training_handler.run_training(_context(request))
+
+    assert result["results"] == ["metrics-series"]  # the worker fetched its own copy

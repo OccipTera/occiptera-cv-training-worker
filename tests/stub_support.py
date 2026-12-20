@@ -107,11 +107,14 @@ def _plain_start(policy, argv, env, cwd, launcher_env=None, output=None):
 def install_unconfined(monkeypatch):
     """Run the stub with no sandbox at all (tests of the worker's own checks of what a runner leaves behind)."""
     status = sandbox.SandboxStatus(True, sys.platform, "test-only passthrough")
-    monkeypatch.setattr(sandbox, "available", lambda connector=False: status)
+    refused = sandbox.SandboxStatus(False, sys.platform, "none", reason="marked unsafe")
+    monkeypatch.setattr(sandbox, "available", lambda connector=False: refused if sandbox._unsafe else status)
     monkeypatch.setattr(sandbox, "start", _plain_start)
 
 
-def install_stub(monkeypatch, tmp_path, *, mode: str = "normal", sha256: str | None = None, content: bytes = WEIGHTS_BYTES):
+def install_stub(
+    monkeypatch, tmp_path, *, mode: str = "normal", sha256: str | None = None, content: bytes = WEIGHTS_BYTES, shared_memory: bool = False
+):
     """Register the stub family and runner in the handler; returns the opener that serves the weights."""
     contract = stub_contract()
     catalog = stub_catalog(contract) if sha256 is None else stub_catalog(contract, sha256)
@@ -125,7 +128,7 @@ def install_stub(monkeypatch, tmp_path, *, mode: str = "normal", sha256: str | N
     code_dir.mkdir(exist_ok=True)
     shutil.copy2(STUB_PATH, code_dir / STUB_PATH.name)
     monkeypatch.setitem(
-        runners.RUNNERS, "stub", ExternalRunner([sys.executable, "-I", str(code_dir / STUB_PATH.name)], read_paths=[code_dir])
+        runners.RUNNERS, "stub", ExternalRunner([sys.executable, "-I", str(code_dir / STUB_PATH.name)], read_paths=[code_dir], shared_memory=shared_memory)
     )
     if not sys.platform.startswith("linux"):
         install_unconfined(monkeypatch)
