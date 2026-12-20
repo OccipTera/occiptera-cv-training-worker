@@ -468,6 +468,7 @@ def test_the_leftovers_sweep_also_removes_the_window_station_access_of_a_crashed
 def test_a_runner_that_fills_its_folder_past_the_limit_is_ended(tmp_path, confined_python, monkeypatch):
     monkeypatch.setattr(windows, "DISK_LIMIT_BYTES", 1024 * 1024)
     monkeypatch.setattr(windows, "DISK_POLL_SECONDS", 0.2)
+    monkeypatch.setattr(windows, "MIN_FREE_BYTES", 0)
     work = tmp_path / "work"
     (work / "data").mkdir(parents=True)
     (work / "runner").mkdir()

@@ -51,6 +51,7 @@ DESKTOP_MASK = 0x20000 | 0x1 | 0x2 | 0x4 | 0x40  # READ_CONTROL | READOBJECTS | 
 # A runner's folder may not grow past this (the Linux limit, 32 GiB, is per file; Windows has no such limit, so the size is polled).
 DISK_LIMIT_BYTES = 32 * 1024**3
 DISK_POLL_SECONDS = 2.0
+MIN_FREE_BYTES = 2 * 1024**3  # the run is ended when its volume has less free space than this
 
 _lock = threading.Lock()  # one change of the window station's access list at a time
 _api = None
@@ -550,12 +551,12 @@ class WindowsProcess:
         self._guard = threading.Lock()
         self._done = threading.Event()
         self.disk_limit_exceeded = False
-        if watch is not None:
-            threading.Thread(target=self._watch_disk, args=(Path(watch),), name="runner-disk-cap", daemon=True).start()
         self._files = files  # the runner's stdin; kept open until the run ends
         self.pid = pid
         self.group_clean: bool | None = None
         self.mode = MODE
+        if watch is not None:  # last: the watcher reads the fields above
+            threading.Thread(target=self._watch_disk, args=(Path(watch),), name="runner-disk-cap", daemon=True).start()
 
     @property
     def returncode(self) -> int | None:
@@ -587,15 +588,24 @@ class WindowsProcess:
         return SandboxReport(True, net="no-network-capability", mode=MODE)
 
     def _watch_disk(self, folder: Path) -> None:
-        """End the run when its folder holds more than ``DISK_LIMIT_BYTES`` (links are not followed)."""
-        while not self._done.wait(DISK_POLL_SECONDS):
-            if _folder_size(folder, DISK_LIMIT_BYTES) > DISK_LIMIT_BYTES:
-                self.disk_limit_exceeded = True
-                print(f"[sandbox] runner {self.pid} wrote more than {DISK_LIMIT_BYTES} bytes; ending it", flush=True)
-                with self._guard:
-                    if self._job:
-                        api().TerminateJobObject(self._job, 1)
+        """End the run when its folder holds more than ``DISK_LIMIT_BYTES``, or the volume is nearly full (a file's other data streams are
+        not counted in the folder's size, so the free space is the backstop). Any failure of the watcher ends the run: the cap fails closed."""
+        try:
+            while not self._done.wait(DISK_POLL_SECONDS):
+                too_big = _folder_size(folder, DISK_LIMIT_BYTES) > DISK_LIMIT_BYTES
+                too_full = shutil.disk_usage(folder).free < MIN_FREE_BYTES
+                if too_big or too_full:
+                    break
+            else:
                 return
+            reason = f"wrote more than {DISK_LIMIT_BYTES} bytes" if too_big else "left too little free space on the disk"
+        except Exception as exc:  # noqa: BLE001
+            reason = f"could not be watched ({exc})"
+        self.disk_limit_exceeded = True
+        print(f"[sandbox] runner {self.pid} {reason}; ending it", flush=True)
+        with self._guard:
+            if self._job:
+                api().TerminateJobObject(self._job, 1)
 
     def _active(self) -> int:
         info = _BasicAccounting()
@@ -652,7 +662,7 @@ def _folder_size(folder: Path, stop_after: int) -> int:
                         if entry.is_symlink():
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            if not os.path.isjunction(entry.path):
+                            if not (entry.stat(follow_symlinks=False).st_file_attributes & 0x400):  # not a reparse point (junction)
                                 pending.append(entry.path)
                         else:
                             total += entry.stat(follow_symlinks=False).st_size

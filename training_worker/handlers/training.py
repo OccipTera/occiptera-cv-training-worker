@@ -234,6 +234,8 @@ def _run_training(ctx: RunContext) -> dict:
             if not process.group_clean:
                 print(f"[training {run_id}] a process of the runner could not be stopped", flush=True)
                 raise NonRetryable(RUNNER_NOT_STOPPED)
+            if getattr(process, "disk_limit_exceeded", False):
+                raise NonRetryable("The model family's run wrote too much to the disk, so it was stopped.")
             # Nothing of the runner is alive now. The folder it wrote to must still hold plain files and folders only.
             _check_runner_output(work_dir, run_id)
         result = _parse_runner_result(result_file, model_out)
