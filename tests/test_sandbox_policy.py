@@ -369,3 +369,27 @@ def test_a_runner_output_folder_with_a_link_inside_is_refused(tmp_path):
 
     with pytest.raises(NonRetryable):
         training_handler._check_runner_output(work, "r")
+
+
+def test_shared_memory_cleanup_removes_only_what_is_new(monkeypatch, tmp_path):
+    monkeypatch.setattr(sandbox, "SHM_DIR", str(tmp_path))
+    (tmp_path / "old").write_text("x")
+    before = sandbox.shm_snapshot()
+    (tmp_path / "left").write_text("x")
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "dir" / "inner").write_text("x")
+
+    assert sandbox.shm_cleanup(before) is True
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["old"]
+    assert sandbox.shm_cleanup(None) is True
+
+
+def test_a_failed_runners_output_is_logged_without_control_characters(tmp_path, capsys):
+    output = tmp_path / "out.log"
+    output.write_bytes(b"fine\n\x1b[31m[training r] forged line\x07\n")
+
+    training_handler._log_runner_output("r1", output)
+
+    text = capsys.readouterr().out
+    assert "\x1b" not in text and "\x07" not in text
+    assert all(line.startswith(("[training r1]", "  runner> ")) for line in text.splitlines())

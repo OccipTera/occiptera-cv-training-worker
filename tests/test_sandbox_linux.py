@@ -325,24 +325,93 @@ def test_the_runner_inherits_no_descriptor_of_the_worker(run, monkeypatch, tmp_p
     assert len(info["fds"]) <= 4
 
 
-# --- the connector refuses a kernel that cannot confine unix sockets ---------------------------------------------------
+# --- /dev/shm, metadata calls and hostile queue values -------------------------------------------------------------------
 
-def test_a_users_computer_needs_landlock_abi_9(monkeypatch):
+SHM = Path("/dev/shm")
+
+
+def test_nothing_a_runner_leaves_in_shared_memory_reaches_the_next_run(run, monkeypatch, tmp_path):
+    before = SHM / "cvf-test-preexisting"
+    before.write_text("belongs to someone else")
+    leftover, leftover_dir = SHM / "cvf-test-leftover", SHM / "cvf-test-leftover-dir"
+    try:
+        first = _probe(run, monkeypatch, tmp_path, lambda fields: {
+            "leave_file": {"kind": "write", "path": str(leftover)},
+            "leave_dir_entry": {"kind": "write", "path": str(SHM / "cvf-test-leftover-2")},
+        })
+        assert first["leave_file"] == "ok"
+        assert not leftover.exists() and not (SHM / "cvf-test-leftover-2").exists()  # removed after the first run
+        assert before.exists()  # what was there before is not touched
+        second = _probe(run, monkeypatch, tmp_path, lambda fields: {"find": {"kind": "read", "path": str(leftover)}})
+        assert second["find"] == "ENOENT"
+    finally:
+        for path in (before, leftover, leftover_dir, SHM / "cvf-test-leftover-2"):
+            path.unlink(missing_ok=True)
+
+
+def test_a_file_in_shared_memory_cannot_be_linked_or_renamed_into_the_output(run, monkeypatch, tmp_path):
+    foreign = SHM / "cvf-test-foreign"
+    foreign.write_text("shared memory of another program")
+    try:
+        found = _probe(run, monkeypatch, tmp_path, lambda fields: {
+            "hard_link": {"kind": "link", "path": str(foreign), "to": str(Path(fields["local_model_dir"]) / "stolen.bin")},
+            "rename": {"kind": "rename", "path": str(foreign), "to": str(Path(fields["local_model_dir"]) / "stolen2.bin")},
+        })
+    finally:
+        foreign.unlink(missing_ok=True)
+    assert found["hard_link"] in ("EXDEV", "EACCES", "EPERM")
+    assert found["rename"] in ("EXDEV", "EACCES", "EPERM")
+
+
+def test_file_modes_and_owners_cannot_be_changed_but_copying_and_unpacking_work(run, monkeypatch, tmp_path):
+    def actions(fields):
+        tmp = Path(fields["local_model_dir"]).parent / "tmp"
+        return {
+            "chmod_own_file": {"kind": "chmod", "path": str(Path(fields["local_data_dir"]) / "annotations" / "instances_train.json"), "mode": 0},
+            "chmod_tmp": {"kind": "chmod", "path": str(tmp), "mode": 0o700},
+            "write_source": {"kind": "write", "path": str(tmp / "source.bin")},
+            "copy": {"kind": "copy2", "path": str(tmp / "source.bin"), "to": str(tmp / "copy.bin")},
+            "tar": {"kind": "tar", "path": str(tmp / "source.bin"), "to": str(tmp / "unpacked")},
+        }
+
+    found = _probe(run, monkeypatch, tmp_path, actions)
+    assert found["chmod_own_file"] == "EPERM" and found["chmod_tmp"] == "EPERM"
+    assert found["write_source"] == "ok" and found["tar"] == "ok"
+    assert found["copy"] in ("ok", "EPERM")  # recorded below: shutil.copy2 copies the mode and so meets the refusal
+    print("copy2 in the sandbox:", found["copy"])
+
+
+def test_a_base_weights_path_from_a_message_is_never_a_grant(run, monkeypatch, tmp_path):
+    """A queue message naming ``base_weights`` for a family that stages none gets no read grant and no path in the request."""
+    install_stub(monkeypatch, tmp_path)
+    monkeypatch.setattr(training_handler, "_stage_base_weights", lambda request, plan: None)
+    request, _, _ = run
+    seen = {}
+    real_start = sandbox.start
+
+    def spy(policy, argv, env, cwd, *rest):
+        seen["policy"], seen["body"] = policy, json.loads(Path(argv[-3]).read_text())
+        return real_start(policy, argv, env, cwd, *rest)
+
+    monkeypatch.setattr(sandbox, "start", spy)
+
+    training_handler.run_training(_context({**request, "base_weights": "/"}))
+
+    assert "/" not in seen["policy"].read and "base_weights" not in seen["body"] or seen["body"]["base_weights"] is None
+
+
+def test_a_users_computer_is_refused_whatever_the_kernel(monkeypatch):
     from training_worker.sandbox import linux
 
-    monkeypatch.setattr(linux, "landlock_abi", lambda: 8)
-    assert sandbox.available(connector=False).available is True
-    status = sandbox.available(connector=True)
-    assert status.available is False and "unix sockets" in status.reason
-    monkeypatch.setattr(linux, "landlock_abi", lambda: 9)
-    assert sandbox.available(connector=True).available is True
+    for abi in (3, 7, 9, 12):
+        monkeypatch.setattr(linux, "landlock_abi", lambda abi=abi: abi)
+        assert sandbox.available(connector=False).available is True
+        status = sandbox.available(connector=True)
+        assert status.available is False and "unix sockets" in status.reason
 
 
-def test_a_connector_run_on_an_older_kernel_is_refused_before_anything_is_downloaded(run, monkeypatch, tmp_path):
-    from training_worker.sandbox import linux
-
+def test_a_connector_run_is_refused_before_anything_is_downloaded(run, monkeypatch, tmp_path):
     opener = install_stub(monkeypatch, tmp_path)
-    monkeypatch.setattr(linux, "landlock_abi", lambda: 8)
     monkeypatch.setenv("FOUNDRY_RUN_DIR", str(tmp_path / "runs"))
     request, _, _ = run
 

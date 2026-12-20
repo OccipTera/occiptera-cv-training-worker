@@ -14,6 +14,7 @@ import glob
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -27,8 +28,7 @@ __all__ = [
 ]
 
 LAUNCHER_SCRIPT = Path(__file__).with_name("launch.py")
-APPLIED_SECONDS = 10.0
-CONNECTOR_MIN_ABI = 9  # Landlock ABI that mediates connecting to pathname unix sockets (Docker, D-Bus, ssh-agent, resolved)
+APPLIED_SECONDS = 10.0  # how long the launcher may take to report; the handler uses the same value
 GROUP_GONE_SECONDS = 5.0
 MAX_POLICY_BYTES = 60_000  # one pipe buffer: the launcher reads it after the worker has closed its end
 
@@ -82,9 +82,10 @@ class SandboxReport:
 def available(connector: bool = False) -> SandboxStatus:
     """Whether a runner can be confined on this machine. Applies nothing to this process.
 
-    On a user's own computer (``connector``) Landlock below ABI 9 cannot stop a runner from connecting to the pathname unix
-    sockets of the user's session (the Docker socket, D-Bus, ssh-agent, a local resolver), so there it is not available
-    (fail closed); the cloud image has no such sockets and keeps the ABI 3 minimum.
+    On a user's own computer (``connector``) it is never available yet: the sandbox does not stop a runner from connecting to
+    the pathname unix sockets of the user's session (the Docker socket, D-Bus, ssh-agent, a local resolver), so there an
+    external runner is refused (fail closed) until that right is handled and tried on a kernel that has it. The cloud image
+    has no such sockets and keeps the Landlock ABI 3 minimum.
     """
     if not sys.platform.startswith("linux"):
         return SandboxStatus(False, sys.platform, "none", reason="there is no launcher for this platform yet")
@@ -94,12 +95,51 @@ def available(connector: bool = False) -> SandboxStatus:
     if reason:
         return SandboxStatus(False, "linux", "none", reason=reason)
     abi = linux.landlock_abi()
-    if connector and abi < CONNECTOR_MIN_ABI:
+    if connector:
         return SandboxStatus(
-            False, "linux", "none", abi=abi,
-            reason=f"Landlock ABI {abi} does not confine unix sockets (needs {CONNECTOR_MIN_ABI}) and this is a user's computer",
+            False, "linux", "none", abi=abi, reason="unix sockets of a user's session are not confined yet, so a computer is refused"
         )
     return SandboxStatus(True, "linux", "landlock+seccomp", abi=abi)
+
+
+SHM_DIR = "/dev/shm"
+
+
+def shm_snapshot() -> set[str] | None:
+    """The names in /dev/shm before a run, or None where there is no such folder."""
+    try:
+        return set(os.listdir(SHM_DIR))
+    except OSError:
+        return None
+
+
+def shm_cleanup(before: set[str] | None) -> bool:
+    """Remove every name in /dev/shm that was not there before the run (whatever the runner left or linked there).
+
+    Call it after the runner's group is dead. Returns False when something could not be removed (the run must then fail):
+    a leftover must never reach the next run. Never follows a link.
+    """
+    if before is None:
+        return True
+    clean = True
+    try:
+        names = os.listdir(SHM_DIR)
+    except OSError:
+        return False
+    for name in names:
+        if name in before:
+            continue
+        path = os.path.join(SHM_DIR, name)
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.unlink(path)
+        except OSError:
+            clean = False
+        if os.path.lexists(path):
+            clean = False
+    return clean
 
 
 def runner_policy(
@@ -192,30 +232,40 @@ class SandboxedProcess:
         whether no live process of the group remains; the answer is also kept in ``group_clean``.
         """
         pgid = self.pid
-        table = _proc_table()
-        members = _group_members(table, pgid)
-        victims = set(_descendants(table, pgid)) | set(members)
-        victims.discard(os.getpid())
-        if self.poll() is None or members:  # after the leader is reaped, only a group that still has a member is signalled
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        for pid in victims:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+
+        def signal_all() -> list[int]:
+            """Kill the group and everything below the leader (while it lives) seen right now; the processes still alive."""
+            table = _proc_table()
+            members = _group_members(table, pgid)
+            victims = set(members)
+            if self.poll() is None:
+                victims |= set(_descendants(table, pgid))
+            victims.discard(os.getpid())
+            if self.poll() is None or members:  # after the leader is reaped, only a group that still has a member is signalled
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            for pid in victims:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            return members
+
+        signal_all()
         try:
             self._process.wait(15)
         except subprocess.TimeoutExpired:
             pass
         deadline = time.monotonic() + GROUP_GONE_SECONDS
         while True:
-            if not _group_members(_proc_table(), pgid):
+            alive = signal_all()  # again on every pass: a process forked in the race window is signalled too
+            if not alive:
                 self.group_clean = self.poll() is not None
                 break
             if time.monotonic() >= deadline:
+                print(f"[sandbox] could not end processes {sorted(alive)[:10]} of group {pgid}", flush=True)
                 self.group_clean = False
                 break
             time.sleep(0.05)

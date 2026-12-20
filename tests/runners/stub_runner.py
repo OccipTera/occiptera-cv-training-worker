@@ -50,6 +50,21 @@ def run_probe(spec, out_dir):
                 os.rename(action["path"], action["to"])
             elif kind == "unlink":
                 os.remove(action["path"])
+            elif kind == "link":
+                os.link(action["path"], action["to"])
+            elif kind == "chmod":
+                os.chmod(action["path"], action["mode"])
+            elif kind == "copy2":
+                import shutil
+
+                shutil.copy2(action["path"], action["to"])
+            elif kind == "tar":
+                import tarfile
+
+                with tarfile.open(action["to"] + ".tar", "w") as archive:
+                    archive.add(action["path"], arcname="member.bin")
+                with tarfile.open(action["to"] + ".tar") as archive:
+                    archive.extractall(action["to"])
             elif kind == "setsid":
                 os.setsid()
             elif kind == "background":  # leaves a child running after the stub exits

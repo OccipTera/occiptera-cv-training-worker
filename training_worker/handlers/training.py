@@ -124,6 +124,8 @@ def _run_training(ctx: RunContext) -> dict:
         ctx.report("preparing", 0.0)
         ctx.check_cancel()
         base_weights = _stage_base_weights(request, plan)
+        # Always the staged value (None clears what a queue message carried): this path is a grant for the runner to read.
+        request.pop("base_weights", None)
         if base_weights:
             request["base_weights"] = base_weights
         if plan.layout in FRAME_SIZE_LAYOUTS:
@@ -156,6 +158,7 @@ def _run_training(ctx: RunContext) -> dict:
         ctx.check_cancel()
         if runner.external:
             runner_output = (scratch_dir / "runner-output.log").open("wb")  # what the runner prints; the worker owns it
+            shm_before = sandbox.shm_snapshot()
             try:
                 process = _start_sandboxed(
                     ctx, runner, run_id, request_file, result_file, log_file, work_dir, staged.data_dir, request, runner_output
@@ -198,6 +201,8 @@ def _run_training(ctx: RunContext) -> dict:
                 # Always end the whole group, also when the leader exited on its own: a child it left behind must not outlive the run.
                 process.stop()
                 runner_output.close()
+                # Nothing the runner left in the shared memory folder may reach the next run (or be linked into its output).
+                shm_clean = sandbox.shm_cleanup(shm_before)
                 if process.returncode not in (0, None):
                     _log_runner_output(run_id, scratch_dir / "runner-output.log")
             elif process.poll() is None:
@@ -206,6 +211,9 @@ def _run_training(ctx: RunContext) -> dict:
         if ctx.cancelled:
             raise Cancelled()
         if runner.external:
+            if not shm_clean:
+                print(f"[training {run_id}] files the runner left in shared memory could not be removed", flush=True)
+                raise NonRetryable(RUNNER_NOT_STOPPED)
             if not process.group_clean:
                 print(f"[training {run_id}] a process of the runner could not be stopped", flush=True)
                 raise NonRetryable(RUNNER_NOT_STOPPED)
@@ -241,7 +249,7 @@ SANDBOX_UNAVAILABLE_CONNECTOR = (
 )
 RUNNER_NOT_STOPPED = "The training run could not be stopped cleanly and was failed."
 # How long the launcher may take to report that the sandbox is in force.
-SANDBOX_APPLIED_SECONDS = 10.0
+SANDBOX_APPLIED_SECONDS = sandbox.APPLIED_SECONDS
 UNSUPPORTED_FAMILY = "This worker cannot train that model family. Update the training component, or choose another model."
 # The views whose builder reads the frame size (the version's manifest.json): a run cannot read that file everywhere.
 FRAME_SIZE_LAYOUTS = ("yolo-polygons", "coco-boxes")
@@ -297,17 +305,22 @@ def _start_sandboxed(ctx, runner, run_id: str, request_file, result_file, log_fi
     return process
 
 
-def _log_runner_output(run_id: str, path: Path, limit: int = 4096) -> None:
-    """The end of what a failed runner printed, to the worker's own log (never to the run's events)."""
+def _log_runner_output(run_id: str, path: Path, limit: int = 1024) -> None:
+    """The end of what a failed runner printed, to the worker's own log (never to the run's events).
+
+    It is third-party text: control characters are dropped and every line is prefixed, so it cannot pose as a log line.
+    """
     try:
         with path.open("rb") as stream:
             stream.seek(0, os.SEEK_END)
             stream.seek(max(0, stream.tell() - limit))
-            tail = stream.read(limit).decode("utf-8", "replace").strip()
+            tail = stream.read(limit).decode("utf-8", "replace")
     except OSError:
         return
-    if tail:
-        print(f"[training {run_id}] the runner's last output:\n{tail}", flush=True)
+    lines = ["".join(ch for ch in line if ch.isprintable()) for line in tail.splitlines()]
+    text = "\n".join(f"  runner> {line}" for line in lines if line.strip())
+    if text:
+        print(f"[training {run_id}] the runner's last output:\n{text}", flush=True)
 
 
 def _check_runner_output(work_dir: Path, run_id: str) -> None:
@@ -324,7 +337,10 @@ def _check_runner_output(work_dir: Path, run_id: str) -> None:
         for name in ("result.json", "events.jsonl"):
             if problem is None and not stat.S_ISREG(os.lstat(work_dir / name).st_mode):
                 problem = f"{name} is not a plain file"
-        for folder, dirs, files in os.walk(work_dir / "model-out", followlinks=False):
+        def unreadable(error: OSError) -> None:
+            raise error  # a folder that cannot be listed is a folder that was not checked
+
+        for folder, dirs, files in os.walk(work_dir / "model-out", followlinks=False, onerror=unreadable):
             if problem:
                 break
             for name in (*dirs, *files):
@@ -353,7 +369,12 @@ def _stage_base_weights(request: dict, plan) -> str | None:
         raise NonRetryable(WEIGHTS_UNAVAILABLE)
     folder = Path(env_str("FOUNDRY_MODEL_DIR", IMAGE_MODEL_DIR)) / "weights"
     try:
-        return ensure_file(str(folder / model.weights.file), model.weights.url, model.weights.sha256)
+        staged = ensure_file(str(folder / model.weights.file), model.weights.url, model.weights.sha256)
+        try:
+            Path(staged).resolve().relative_to(folder.resolve())
+        except (OSError, ValueError):
+            raise NonRetryable(WEIGHTS_UNAVAILABLE) from None
+        return staged
     except DownloadRefused as exc:
         print(f"[training {request.get('run_id')}] base weights: {exc}", flush=True)
         raise NonRetryable(WEIGHTS_UNAVAILABLE) from exc

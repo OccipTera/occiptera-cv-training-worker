@@ -46,7 +46,7 @@ READ = FS_READ_FILE | FS_READ_DIR
 READ_EXEC = READ | FS_EXECUTE
 READ_WRITE = (
     READ | FS_WRITE_FILE | FS_REMOVE_DIR | FS_REMOVE_FILE | FS_MAKE_DIR | FS_MAKE_REG | FS_MAKE_SOCK | FS_MAKE_FIFO
-    | FS_REFER | FS_TRUNCATE  # no MAKE_SYM: a runner cannot plant a link the worker might follow
+    | FS_TRUNCATE  # no MAKE_SYM and no REFER: no symlink, and no hard link or rename from one folder to another (/dev/shm to model-out)
 )
 # What a rule on a file (not a folder) may carry: the kernel refuses a folder-only right on a file.
 FILE_RIGHTS = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV
@@ -80,6 +80,9 @@ NR_IO_URING = (425, 426, 427)  # setup, enter, register
 EPERM_SYSCALLS = (
     101, 310, 311, 321, 298, 323, 250, 248, 249, 272, 308, 165, 166, 155, 161,
     112, 109,  # setsid, setpgid
+    # Landlock does not mediate these: chmod, fchmodat, fchmodat2, chown, lchown, fchownat, setxattr, lsetxattr, removexattr,
+    # lremovexattr by path (fchmod and fchown on a descriptor stay)
+    90, 268, 452, 92, 94, 260, 188, 189, 197, 198,
     304, 303,  # open_by_handle_at, name_to_handle_at
     430, 431, 432, 433, 428, 429, 442,  # fsopen, fsconfig, fsmount, fspick, open_tree, move_mount, mount_setattr
 )
