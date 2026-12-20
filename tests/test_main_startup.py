@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from cvf_core.queue.messages import JobKind
-
 from training_worker import main as worker_main
 
 
