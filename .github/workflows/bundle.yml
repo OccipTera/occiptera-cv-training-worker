@@ -1,0 +1,60 @@
+name: Publish bundle
+
+# A tag `bundle-vX.Y.Z` on a commit of `development` starts the infrastructure repository's publish-bundle.yml for this role.
+# This workflow holds no signing key and no Azure identity: it only checks the tag and starts that workflow, which builds, signs and
+# uploads the bundle. The owner approves that run on the infrastructure repository's environment, and merges the pull request that
+# pins the new version in the API.
+
+on:
+  push:
+    tags: ['bundle-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bundle-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: bundle-dispatch
+    env:
+      TAG: ${{ github.ref_name }}
+      ROLE: training
+    steps:
+      - name: Check the tag name
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^bundle-v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::The tag must look like bundle-vX.Y.Z"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The tagged commit is on development
+        run: |
+          git fetch --no-tags origin development
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/development; then
+            echo "::error::The tagged commit is not on origin/development"
+            exit 1
+          fi
+
+      # bundle.yaml carries no version field today (the version is the tag's), so there is no tag-against-file check.
+      - name: Read the version and the core tag
+        id: read
+        run: python3 scripts/bundle_dispatch.py "$TAG" requirements_core.txt >> "$GITHUB_OUTPUT"
+
+      - name: Start the bundle build in the infrastructure repository
+        env:
+          GH_TOKEN: ${{ secrets.BUNDLE_DISPATCH_TOKEN }}
+          VERSION: ${{ steps.read.outputs.version }}
+          CORE_REF: ${{ steps.read.outputs.core_ref }}
+        run: |
+          gh workflow run publish-bundle.yml -R OccipTera/occiptera-cv-infrastructure --ref development \
+            -f role="$ROLE" -f version="$VERSION" -f role_ref="$TAG" -f core_ref="$CORE_REF" -f publish=true

@@ -1,6 +1,6 @@
-# The training role's runtime bundle for a user's own machine (design 10 section 7): what the shared builder packs. DRAFT: not built yet; the
-# first real build is part of the Windows spike. Known questions it will answer: whether the compiled worker can be started as
-# "python -m training_worker.main" and whether the training child process (train_yolo.py) can run as a compiled module.
+# The training role's runtime bundle for a user's own machine (design 10 section 7): what the shared builder packs.
+# It is built from a bundle-vX.Y.Z tag on a commit of development by the infrastructure repository's publish-bundle.yml (see the README,
+# "Release a bundle"); the version is the tag's, so this file carries none.
 role: training
 entryModule: training_worker.main
 python: "3.12"
