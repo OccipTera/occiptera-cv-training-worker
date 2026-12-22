@@ -1,0 +1,27 @@
+# Allowed "foundry" lines for scripts/check-names.sh (#335). One extended regular expression per line, matched against path:line:text.
+# Each entry names a file and a token and says why it stays and when it goes. The owner reviews every change to this file.
+
+
+# the sandbox capability cvfoundryTrainingRunner, kept for good (its SID derives from the name)
+^scripts/check-windows-sandbox\.ps1:[0-9]+:.*cvfoundryTrainingRunner
+^scripts/check_windows_sandbox\.py:[0-9]+:.*cvfoundryTrainingRunner
+^training_worker/sandbox/windows\.py:[0-9]+:.*cvfoundryTrainingRunner
+
+# the AppContainer profile and probe prefix, kept for good
+^training_worker/sandbox/windows\.py:[0-9]+:.*(CVFoundry\.(Runner|Probe)\.)
+
+# the run environment names, renamed to OCCIPLAB_* in phase B
+^tests/stub_support\.py:[0-9]+:.*FOUNDRY_[A-Z_]*
+^tests/test_runners\.py:[0-9]+:.*FOUNDRY_[A-Z_]*
+^tests/test_sandbox_linux\.py:[0-9]+:.*FOUNDRY_[A-Z_]*
+^tests/test_sandbox_policy\.py:[0-9]+:.*FOUNDRY_[A-Z_]*
+^tests/test_sandbox_windows\.py:[0-9]+:.*FOUNDRY_[A-Z_]*
+^tests/test_stub_runner\.py:[0-9]+:.*FOUNDRY_[A-Z_]*
+^tests/test_weights\.py:[0-9]+:.*FOUNDRY_[A-Z_]*
+^training_worker/handlers/training\.py:[0-9]+:.*FOUNDRY_[A-Z_]*
+^training_worker/main\.py:[0-9]+:.*FOUNDRY_[A-Z_]*
+^training_worker/runners/base\.py:[0-9]+:.*FOUNDRY_[A-Z_]*
+^training_worker/weights\.py:[0-9]+:.*FOUNDRY_[A-Z_]*
+
+# the connector service, folder, pipe, package and file names, renamed in phase C
+^scripts/check-windows-sandbox\.ps1:[0-9]+:.*[Ff]oundry ?[Cc]onnector
