@@ -67,7 +67,8 @@ def test_the_external_runner_environment_is_an_allow_list():
     base = {
         "PATH": "/bin", "SystemRoot": "C:\\Windows", "TEMP": "/t", "TMP": "/t", "TMPDIR": "/t", "HOME": "/h", "USERPROFILE": "C:\\u",
         "CUDA_VISIBLE_DEVICES": "0", "NVIDIA_VISIBLE_DEVICES": "all", "LD_LIBRARY_PATH": "/lib", "OCCIPLAB_MODEL_DIR": "/models",
-        "OCCIPLAB_RUN_DIR": "/run", "OCCIPLAB_WORKER_ID": "w", "AZURE_BLOB_CONNECTION_STRING": "UseDevelopmentStorage=true",
+        "OCCIPLAB_RUN_DIR": "/run", "OCCIPLAB_WORKER_ID": "w",
+        "OCCIPLAB_JOB_ID": "1001", "OCCIPLAB_ATTEMPT_ID": "a1", "OCCIPLAB_KIND": "training", "OCCIPLAB_CACHE_DIR": "/cache", "AZURE_BLOB_CONNECTION_STRING": "UseDevelopmentStorage=true",
         "AZURE_CLIENT_SECRET": "s", "WORKER_SHARED_SECRET": "p", "WORKER_API_URL": "https://api", "HTTPS_PROXY": "http://p",
         "PYTHONPATH": "/code", "SOMETHING_ELSE": "x", OLD_MODEL_DIR: "/old",
     }

@@ -18,11 +18,11 @@ from stub_support import STUB_FAMILY, STUB_MODEL, WEIGHTS_BYTES, install_stub
 from cvf_core.blob import keys
 from cvf_core.domain.training_errors import classify_training_error
 from cvf_core.queue.messages import JobKind
-
-OLD_MODEL_DIR = "".join(("FOUN", "DRY_MODEL_DIR"))  # the retired name, built so the leftover check does not see it
 from cvf_core.worker import job_io
 from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
 from training_worker.handlers import training as training_handler
+
+OLD_MODEL_DIR = "".join(("FOUN", "DRY_MODEL_DIR"))  # the retired name, built so the leftover check does not see it
 
 RUN_ID = "train-stub1"
 JOB_ID = "1001"
@@ -158,8 +158,9 @@ def test_the_runner_gets_a_ready_coco_dataset_and_a_request_of_local_paths(run, 
 def test_the_runners_environment_holds_no_credential(run, monkeypatch, tmp_path):
     install_stub(monkeypatch, tmp_path, mode="dump-env")
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "secret-key")
-    monkeypatch.setenv("OCCIPLAB_WORKER_ID", "w1")
-    monkeypatch.setenv("OCCIPLAB_API_URL", "http://api")
+    # the seven run names except OCCIPLAB_RUN_DIR, which would switch the handler to connector mode (the unit test in test_runners.py sets all seven)
+    for name, value in {"OCCIPLAB_WORKER_ID": "w1", "OCCIPLAB_JOB_ID": "1001", "OCCIPLAB_ATTEMPT_ID": "a1", "OCCIPLAB_KIND": "training", "OCCIPLAB_CACHE_DIR": "/cache"}.items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setenv(OLD_MODEL_DIR, "/stray-old-name")
     monkeypatch.setenv("WORKER_API_URL", "http://api")
     monkeypatch.setenv("WORKER_RUN_TOKEN", "run-token")
