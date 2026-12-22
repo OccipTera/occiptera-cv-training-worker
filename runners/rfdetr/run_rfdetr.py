@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import time
+import traceback
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -389,7 +390,13 @@ def run(request_file: str, result_file: str, events_file: str) -> int:
             return original(*args, **kwargs)
 
         training.build_trainer = build_trainer
-        model = getattr(rfdetr, settings["cls"])(pretrain_weights=settings["weights"], resolution=settings["resolution"])
+        # rfdetr creates the folder of a weights path it is given (os.makedirs), and the sandbox cannot look at the folders above the weights it
+        # may read, so makedirs climbs to the drive root and fails with "Access is denied: 'C:\\'". Hand it a copy in this run's own folder.
+        weights_dir = work / "rfdetr-weights"
+        weights_dir.mkdir(parents=True, exist_ok=True)
+        staged = weights_dir / os.path.basename(str(settings["weights"]).replace("\\", "/"))
+        shutil.copyfile(settings["weights"], staged)
+        model = getattr(rfdetr, settings["cls"])(pretrain_weights=str(staged), resolution=settings["resolution"])
         reporter.event("Training started.", curated=True, percent=0.0)
         lr = settings["lr"]
         model.train(
@@ -419,6 +426,7 @@ def run(request_file: str, result_file: str, events_file: str) -> int:
             finish(result_file, "failed", error=GPU_MEMORY_MESSAGE)
         else:
             print(f"rfdetr runner failed: {type(exc).__name__}: {str(exc)[:500]}", file=sys.stderr, flush=True)
+            print("rfdetr runner traceback: " + " | ".join(line.strip() for line in traceback.format_tb(exc.__traceback__)[-4:])[:700], file=sys.stderr, flush=True)
             finish(result_file, "failed", error=f"RF-DETR training failed: {type(exc).__name__}")
     return 1
 
