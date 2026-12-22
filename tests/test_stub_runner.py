@@ -93,7 +93,7 @@ def test_a_completed_run_uploads_the_weights_and_the_documents(run, monkeypatch,
 
     assert result["results"] == ["metrics-series"]
     assert result["modelPath"] == f"blob://{settings.blob.training_container}/{request['artifact_key']}"
-    assert blob.download_bytes(settings.blob.training_container, request["artifact_key"]) == b"w" * 1024
+    assert blob.download_bytes(settings.blob.training_container, request["artifact_key"]) .startswith(b"PK\x03\x04")
     assert _stored(blob, settings, "results/metrics-series.json")["results/metrics-series.json"]
     # the unknown metric id is dropped from every point, the contract ids stay
     assert [p["epoch"] for p in result["metrics"]] == [1, 2, 3]
@@ -111,7 +111,7 @@ def test_a_normal_run_completes_with_the_default_maximum(run, monkeypatch, tmp_p
     result = training_handler.run_training(_context(request))
 
     assert result["results"] == ["metrics-series"]
-    assert blob.download_bytes(settings.blob.training_container, request["artifact_key"]) == b"w" * 1024
+    assert blob.download_bytes(settings.blob.training_container, request["artifact_key"]) .startswith(b"PK\x03\x04")
 
 
 def test_the_runner_gets_a_ready_coco_dataset_and_a_request_of_local_paths(run, monkeypatch, tmp_path):
@@ -320,3 +320,65 @@ def test_the_request_cannot_choose_the_runner(run, monkeypatch, tmp_path):
     training_handler.run_training(_context({**request, "runner": "ultralytics", "task": "segment", "layout": "yolo-boxes", "argv": ["x"]}))
 
     assert (seen["body"]["task"], seen["body"]["layout"]) == ("detect", "coco-boxes")
+
+
+@pytest.mark.parametrize("mode", ["non-zip-weights", "huge-weights"])
+def test_weights_that_are_not_a_zip_or_are_over_one_gib_fail_the_run_before_any_upload(run, monkeypatch, tmp_path, mode):
+    install_stub(monkeypatch, tmp_path, mode=mode)
+    request, blob, settings = run
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(_context(request))
+
+    assert caught.value.safe_message == "The training result does not match this run."
+    assert blob.get_size(settings.blob.training_container, request["artifact_key"]) is None
+    assert _stored(blob, settings, "results/metrics-series.json")["results/metrics-series.json"] is None
+
+
+def test_a_real_zip_checkpoint_passes_the_weights_check(tmp_path):
+    import zipfile
+
+    path = tmp_path / "best.pth"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("archive/data.pkl", __import__("pickle").dumps({"a": 1}, protocol=2))
+    training_handler._check_external_weights(path, "r")
+    assert training_handler.MAX_EXTERNAL_WEIGHTS_BYTES == 1024 ** 3
+    with pytest.raises(NonRetryable):
+        training_handler._check_external_weights(None, "r")
+
+
+def _zip_with(pickled: bytes, path):
+    import zipfile
+
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("archive/data.pkl", pickled)
+
+
+def test_a_checkpoint_zip_whose_pickle_runs_code_is_refused_and_a_tensor_pickle_is_accepted(tmp_path):
+    import os
+    import pickle
+    from collections import OrderedDict
+
+    class Evil:
+        def __reduce__(self):
+            return (os.system, ("echo pwned",))
+
+    bad = tmp_path / "bad.pth"
+    _zip_with(pickle.dumps(OrderedDict(model=Evil()), protocol=2), bad)
+    with pytest.raises(NonRetryable):
+        training_handler._check_external_weights(bad, "r")
+    for protocol in (2, 4):
+        bad4 = tmp_path / f"bad{protocol}.pth"
+        _zip_with(pickle.dumps(Evil(), protocol=protocol), bad4)
+        with pytest.raises(NonRetryable):
+            training_handler._check_external_weights(bad4, "r")
+    good = tmp_path / "good.pth"
+    _zip_with(pickle.dumps(OrderedDict(model=OrderedDict(w=[1.0]), class_names=["a"]), protocol=2), good)
+    training_handler._check_external_weights(good, "r")
+
+
+def test_a_real_torch_checkpoint_passes_the_pickle_scan(tmp_path):
+    torch = pytest.importorskip("torch")
+    path = tmp_path / "best.pth"
+    torch.save({"model": {"w": torch.zeros(2, 2)}, "args": {"lr": 1e-4, "names": ["a"]}, "class_names": ["a"]}, path)
+    training_handler._check_external_weights(path, "r")

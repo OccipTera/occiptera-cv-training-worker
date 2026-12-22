@@ -49,3 +49,19 @@ jobs:
       - name: The check itself fails when it should
         shell: bash
         run: bash scripts/check-names.sh --self-test
+
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Known vulnerabilities in the locked packages (the runner's lock and the bundle's)
+        shell: bash
+        run: |
+          pip install pip-audit
+          pip-audit --require-hashes --disable-pip -r runners/rfdetr/requirements.lock
+          pip-audit --require-hashes --disable-pip -r bundle.lock.txt
