@@ -7,7 +7,6 @@ not registered fails before anything is downloaded.
 
 from __future__ import annotations
 
-import os
 import sys
 import tempfile
 from dataclasses import dataclass
