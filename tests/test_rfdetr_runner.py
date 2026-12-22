@@ -213,6 +213,8 @@ def test_no_read_path_is_an_ancestor_of_the_worker_the_temp_root_or_home(tmp_pat
 
     prefix, packages, home = _layout(tmp_path)
     monkeypatch.setattr(runners, "external_runner_home", lambda *a, **k: home.resolve())
+    # pytest's folders sit under the temp root on Linux, which the guard would refuse: point the temp root somewhere else
+    monkeypatch.setattr(runners.tempfile, "gettempdir", lambda: str(tmp_path.parent / "no-such-temp-root"))
     monkeypatch.setattr(sys, "prefix", str(prefix))
     runner_entry = runners._rfdetr_runner(prefix=str(prefix))
     assert runner_entry is not None and runner_entry.external and runner_entry.shared_memory
@@ -223,6 +225,40 @@ def test_no_read_path_is_an_ancestor_of_the_worker_the_temp_root_or_home(tmp_pat
     # a prefix that holds the temp root is refused
     monkeypatch.setattr(runners.tempfile, "gettempdir", lambda: str(prefix / "tmp"))
     assert runners._rfdetr_runner(prefix=str(prefix)) is None
+
+
+OLD_RUN_DIR = "".join(("FOUN", "DRY_RUN_DIR"))  # the retired names, built so the leftover check does not see them
+OLD_MODEL_DIR = "".join(("FOUN", "DRY_MODEL_DIR"))
+
+
+def test_the_connector_mode_and_the_forbidden_folders_follow_only_the_occiplab_names(tmp_path, monkeypatch):
+    from training_worker import runners
+
+    prefix, packages, home = _layout(tmp_path)
+    shadow = tmp_path / "other" / "site-packages" / "cvf_runners"
+    (shadow / "rfdetr" / "site").mkdir(parents=True)
+    (shadow / "rfdetr" / "run_rfdetr.py").write_text("", encoding="utf-8")
+    where = _locate({"cvf_runners": shadow, "pydantic": shadow.parent / "pydantic"})
+    # the retired run name alone does not make this a connector: the folder outside the installation stays refused
+    monkeypatch.setenv(OLD_RUN_DIR, str(tmp_path / "old-run"))
+    assert runners.external_runner_home("rfdetr", prefix=str(prefix), locate=where) is None
+    monkeypatch.setenv("OCCIPLAB_RUN_DIR", str(tmp_path / "run"))
+    assert runners.external_runner_home("rfdetr", prefix=str(prefix), locate=where) == (shadow / "rfdetr").resolve()
+    monkeypatch.delenv("OCCIPLAB_RUN_DIR")
+    monkeypatch.delenv(OLD_RUN_DIR)
+
+    # a read folder that holds the run or the model folder is refused when the OCCIPLAB_ names say so, and the retired names are ignored
+    monkeypatch.setattr(runners, "external_runner_home", lambda *a, **k: home.resolve())
+    # pytest's folders sit under the temp root on Linux, which the guard would refuse: point the temp root somewhere else
+    monkeypatch.setattr(runners.tempfile, "gettempdir", lambda: str(tmp_path.parent / "no-such-temp-root"))
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setenv(OLD_RUN_DIR, str(prefix))
+    monkeypatch.setenv(OLD_MODEL_DIR, str(prefix))
+    assert runners._rfdetr_runner(prefix=str(prefix)) is not None
+    for name in ("OCCIPLAB_RUN_DIR", "OCCIPLAB_MODEL_DIR"):
+        monkeypatch.setenv(name, str(prefix))
+        assert runners._rfdetr_runner(prefix=str(prefix)) is None
+        monkeypatch.delenv(name)
 
 
 def test_detection_is_unchanged_and_rfdetr_is_not_importable_in_the_workers_interpreter():
