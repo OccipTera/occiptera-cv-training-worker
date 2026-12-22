@@ -290,7 +290,7 @@ def create_profile(name: str) -> _Sid:
     api().DeleteAppContainerProfile(name)  # a profile left by a crashed run of the same id; the result is of no interest
     pointer = ctypes.c_void_p()
     _check_hresult(
-        api().CreateAppContainerProfile(name, name, "CV Foundry training runner (one run)", None, 0, ctypes.byref(pointer)),
+        api().CreateAppContainerProfile(name, name, "OccipLab training runner (one run)", None, 0, ctypes.byref(pointer)),
         "creating the container profile",
     )
     try:

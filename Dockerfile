@@ -97,7 +97,7 @@ ENV UPLOAD_DIR=/scratch \
     WORKER_MODE=loop \
     WORKER_QUEUES=jobs-training
 
-LABEL org.opencontainers.image.title="cv-foundry-worker-training"
+LABEL org.opencontainers.image.title="occiplab-worker-training"
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3     CMD ["python", "-m", "cvf_core.worker.liveness", "--max-age", "180"]
 USER app

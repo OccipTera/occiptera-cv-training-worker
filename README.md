@@ -1,6 +1,6 @@
 # occiptera-cv-training-worker
 
-The CV Foundry training worker (GPU). It fine-tunes a YOLO model on a published dataset version: it
+The OccipLab training worker (GPU). It fine-tunes a YOLO model on a published dataset version: it
 rebuilds the training images from the source video, runs the fine-tuning (`train_yolo.py`) and stores
 the model weights in Blob Storage. It takes its work from the Storage Queue `jobs-training` and runs as
 the Azure Container Apps Job `cvf-<env>-training` on the T4 profile: the job scales from zero on its
@@ -40,5 +40,5 @@ repository's `publish-bundle.yml`; this repository only starts it.
    tag name and that the commit is on `development`, reads the core tag from `requirements_core.txt`
    (`scripts/bundle_dispatch.py`) and starts `publish-bundle.yml` with role `training`, the version, the tag and the core tag.
 3. The owner approves that run on the infrastructure repository's environment. When it succeeds, it opens a pull request in
-   the API repository that pins the new version and its manifest hash in `foundry_api/compute/bundles.yaml`; the owner reviews
+   the API repository that pins the new version and its manifest hash in `occiplab_api/compute/bundles.yaml`; the owner reviews
    and merges it. Until then the API keeps serving the previous version.
