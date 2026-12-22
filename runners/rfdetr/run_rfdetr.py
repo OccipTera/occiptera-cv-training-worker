@@ -11,6 +11,7 @@ folder beside this file; torch, numpy, Pillow and the rest come from the worker'
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
@@ -22,6 +23,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent
+
+# Windows sandbox: the data loader's worker processes (spawned, with their queues and shared memory) fail to start inside the AppContainer
+# (the first real run stopped in the data loader's set-up). The training frames are small; load them in the training process there.
+DATALOADER_WORKERS = 0 if sys.platform == "win32" else 2
 
 # The four catalogue base weights and the rfdetr class that trains each (the size comes from the file name, never from free text).
 SIZE_BY_WEIGHTS = {
@@ -403,7 +408,7 @@ def run(request_file: str, result_file: str, events_file: str) -> int:
             dataset_dir=str(data_root), output_dir=str(out_dir), epochs=settings["epochs"], batch_size=settings["batch_size"],
             grad_accum_steps=settings["grad_accum_steps"], lr=lr, lr_encoder=1.5 * lr, early_stopping=settings["patience"] > 0,
             early_stopping_patience=max(1, settings["patience"]), tensorboard=False, wandb=False, mlflow=False, progress_bar=None,
-            num_workers=2, compute_val_loss=True,
+            num_workers=DATALOADER_WORKERS, compute_val_loss=True,
             eval_backend="faster_coco_eval",  # Apache-2.0, in the lock; the default backend (vernier) is not shipped
         )
         best_source = out_dir / "checkpoint_best_total.pth"
@@ -425,6 +430,7 @@ def run(request_file: str, result_file: str, events_file: str) -> int:
         if _is_out_of_memory(exc):
             finish(result_file, "failed", error=GPU_MEMORY_MESSAGE)
         else:
+            gc.collect()  # a half-built object's noisy __del__ would otherwise print after these lines, which are all the worker keeps
             print(f"rfdetr runner failed: {type(exc).__name__}: {str(exc)[:500]}", file=sys.stderr, flush=True)
             print("rfdetr runner traceback: " + " | ".join(line.strip() for line in traceback.format_tb(exc.__traceback__)[-4:])[:700], file=sys.stderr, flush=True)
             finish(result_file, "failed", error=f"RF-DETR training failed: {type(exc).__name__}")
