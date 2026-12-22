@@ -40,6 +40,15 @@ def _record_uploads(monkeypatch, blob, *, fail=None):
 
 def _yolo_licence(monkeypatch):
     """The stub model is not in the licence catalogue: give the run the licence files of a shipped model."""
+    from cvf_core.domain import catalog
+
+    real_catalog = catalog.load_catalog()
+
+    class _Known:
+        def training_model(self, model_id):
+            return real_catalog.training_model("yolo26n")
+
+    monkeypatch.setattr(catalog, "load_catalog", lambda: _Known())
     monkeypatch.setattr(licences, "licence_files", lambda model_id, run_id: REAL_LICENCE_FILES("yolo26n", run_id))
 
 
@@ -194,3 +203,16 @@ def test_weights_that_are_a_link_or_a_folder_are_refused(tmp_path):
         with pytest.raises(NonRetryable) as caught:
             training_handler._publish_weights(request, RUN_ID, {"bestWeightsFile": str(path)}, out)
         assert caught.value.safe_message == training_handler.RESULT_MISMATCH
+
+
+def test_a_licence_text_that_is_not_bundled_fails_the_run(run, monkeypatch, tmp_path):  # noqa: F811
+    install_stub(monkeypatch, tmp_path)
+    _yolo_licence(monkeypatch)
+    request, blob, settings = run
+    monkeypatch.setattr(licences, "licence_files", lambda model_id, run_id: (_ for _ in ()).throw(ValueError("not bundled")))
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler.run_training(_context(request))
+
+    assert caught.value.safe_message == training_handler.PACKAGE_FAILED
+    assert blob.get_size(settings.blob.training_container, keys.package_key(RUN_ID, "model.json")) is None

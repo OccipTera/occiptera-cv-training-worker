@@ -720,6 +720,7 @@ def _publish_package(request: dict, run_id: str, plan, contract, staged, weights
         print(f"[training {run_id}] no model package: the run has no dataset version", flush=True)
         return
     from cvf_core.blob import keys
+    from cvf_core.domain.catalog import load_catalog as core_catalog
     from cvf_core.domain.licences import licence_files
     from cvf_core.domain.training_prep import dataset_class_names
 
@@ -735,10 +736,10 @@ def _publish_package(request: dict, run_id: str, plan, contract, staged, weights
         )
         size, digest = sha256_file(weights_path)
         files = [FileEntry(f"weights/{artifact.weights_file}", PACKAGE_WEIGHTS_BLOB, size, digest, "weights")]
-        try:
-            documents = licence_files(str(request["modelId"]), run_id)
-        except ValueError:
-            documents = {}  # a model this worker's catalogue does not know: the API regenerates the licence anyway
+        # A model this worker's catalogue does not know gets no licence entries (the API regenerates the licence anyway);
+        # any other failure of the licence files (a text that is not bundled) fails the run.
+        known = core_catalog().training_model(str(request["modelId"])) is not None
+        documents = licence_files(str(request["modelId"]), run_id) if known else {}
         for name, data in documents.items():
             target = staging / name
             target.write_bytes(data)
