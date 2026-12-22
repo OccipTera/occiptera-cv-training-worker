@@ -141,6 +141,6 @@ def install_stub(
     monkeypatch.setattr(
         training_handler, "external_request", lambda **fields: {**core_external_request(**fields), "stub_mode": mode}
     )
-    monkeypatch.setenv("FOUNDRY_MODEL_DIR", str(tmp_path / "models"))
+    monkeypatch.setenv("OCCIPLAB_MODEL_DIR", str(tmp_path / "models"))
     monkeypatch.setattr(training_handler, "POLL_SECONDS", 0.05)
     return opener

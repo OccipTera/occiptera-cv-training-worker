@@ -7,7 +7,7 @@
     1. copies the worker's sandbox code and scripts\check_windows_sandbox.py to a scratch folder under ProgramData,
     2. grants the capability "cvfoundryTrainingRunner" read and execute on the two layer folders you name (icacls); this is the grant
        the connector will make for itself in #311,
-    3. runs the check as a scheduled task under the connector's service account (NT SERVICE\FoundryConnector). The check uses the
+    3. runs the check as a scheduled task under the connector's service account (NT SERVICE\OccipLabConnector). The check uses the
        worker's own sandbox code to start the bundle's python in a per-run AppContainer, prints the CUDA sum for each GPU, and tries a
        TCP connection to a listener on this machine and to a public address, a file of a sibling run and a file only the service
        account may read,
@@ -20,13 +20,13 @@
 .PARAMETER RoleLayer
   The training role layer folder (contains site-packages).
 .PARAMETER ServiceAccount
-  Default NT SERVICE\FoundryConnector.
+  Default NT SERVICE\OccipLabConnector.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$BaseLayer,
     [Parameter(Mandatory)][string]$RoleLayer,
-    [string]$ServiceAccount = 'NT SERVICE\FoundryConnector'
+    [string]$ServiceAccount = 'NT SERVICE\OccipLabConnector'
 )
 
 $ErrorActionPreference = 'Stop'

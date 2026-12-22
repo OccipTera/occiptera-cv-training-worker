@@ -51,7 +51,7 @@ def test_without_a_sandbox_the_run_fails_before_anything_is_downloaded(run, monk
 def test_a_connector_run_is_told_to_move_to_the_cloud(run, monkeypatch, tmp_path):
     opener = install_stub(monkeypatch, tmp_path)
     _unavailable(monkeypatch)
-    monkeypatch.setenv("FOUNDRY_RUN_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("OCCIPLAB_RUN_DIR", str(tmp_path / "runs"))
     request, _, _ = run
 
     with pytest.raises(NonRetryable) as caught:

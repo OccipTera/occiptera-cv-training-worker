@@ -110,15 +110,15 @@ def _run_training(ctx: RunContext) -> dict:
         print(f"[training {run_id}] {exc}", flush=True)
         raise NonRetryable(UNSUPPORTED_FAMILY) from exc
     runner = plan.runner
-    if runner.external and not env_str("FOUNDRY_RUN_DIR") and isinstance(request.get("source_video"), dict):
+    if runner.external and not env_str("OCCIPLAB_RUN_DIR") and isinstance(request.get("source_video"), dict):
         # In the cloud the worker fetches the video itself; a path a message carries is never cut into a runner's data.
         request["source_video"] = {key: value for key, value in request["source_video"].items() if key != "local_path"}
     if runner.external:
         # Fail closed (1 of 2): an external runner never starts on a machine that cannot confine it, and nothing is downloaded first.
-        status = sandbox.available(connector=bool(env_str("FOUNDRY_RUN_DIR")))
+        status = sandbox.available(connector=bool(env_str("OCCIPLAB_RUN_DIR")))
         if not status.available:
             print(f"[training {run_id}] {status.line()}", flush=True)
-            raise NonRetryable(SANDBOX_UNAVAILABLE_CONNECTOR if env_str("FOUNDRY_RUN_DIR") else SANDBOX_UNAVAILABLE)
+            raise NonRetryable(SANDBOX_UNAVAILABLE_CONNECTOR if env_str("OCCIPLAB_RUN_DIR") else SANDBOX_UNAVAILABLE)
     request["task"] = plan.task
     metric_ids = _event_metric_ids(contract, plan.family)
 
@@ -143,7 +143,7 @@ def _run_training(ctx: RunContext) -> dict:
                 boundary = sandbox.prepare_run(run_id, scratch_dir / "data", work_dir)
             except sandbox.SandboxUnavailableError as exc:
                 print(f"[training {run_id}] sandbox not prepared: {exc}", flush=True)
-                raise NonRetryable(SANDBOX_UNAVAILABLE_CONNECTOR if env_str("FOUNDRY_RUN_DIR") else SANDBOX_UNAVAILABLE) from exc
+                raise NonRetryable(SANDBOX_UNAVAILABLE_CONNECTOR if env_str("OCCIPLAB_RUN_DIR") else SANDBOX_UNAVAILABLE) from exc
         request_file = work_dir / "request.json"
         result_file = work_dir / "result.json"
         log_file = work_dir / ("events.jsonl" if runner.external else "worker.log.jsonl")
@@ -311,7 +311,7 @@ def _start_sandboxed(ctx, runner, run_id: str, request_file, result_file, log_fi
     for name in ("TMPDIR", "TMP", "TEMP"):
         env[name] = str(work_dir / "tmp")
     env["HOME"] = str(work_dir / "home")
-    refused = SANDBOX_UNAVAILABLE_CONNECTOR if env_str("FOUNDRY_RUN_DIR") else SANDBOX_UNAVAILABLE
+    refused = SANDBOX_UNAVAILABLE_CONNECTOR if env_str("OCCIPLAB_RUN_DIR") else SANDBOX_UNAVAILABLE
     begun = time.monotonic()
     try:
         process = sandbox.start(policy, runner.command(request_file, result_file, log_file), env, work_dir, child_env(), output, **({'run': boundary} if boundary is not None else {}))
@@ -404,7 +404,7 @@ def _check_runner_output(work_dir: Path, run_id: str) -> None:
 def _stage_base_weights(request: dict, plan) -> str | None:
     """The local path of the model's base weights for a family whose weights the catalogue pins; None for the others.
 
-    The file is fetched once into ``{FOUNDRY_MODEL_DIR or /opt}/weights``, checked against its pinned SHA-256, and
+    The file is fetched once into ``{OCCIPLAB_MODEL_DIR or /opt}/weights``, checked against its pinned SHA-256, and
     found there on the next run. A missing catalogue entry, a refused address or a wrong digest fails the run for good; a
     failed fetch (network, server) is raised as a plain error so the run is retried.
     """
@@ -413,7 +413,7 @@ def _stage_base_weights(request: dict, plan) -> str | None:
     model = load_catalog().training_model(request.get("modelId"))
     if model is None or model.weights is None:
         raise NonRetryable(WEIGHTS_UNAVAILABLE)
-    folder = Path(env_str("FOUNDRY_MODEL_DIR", IMAGE_MODEL_DIR)) / "weights"
+    folder = Path(env_str("OCCIPLAB_MODEL_DIR", IMAGE_MODEL_DIR)) / "weights"
     try:
         staged = ensure_file(str(folder / model.weights.file), model.weights.url, model.weights.sha256)
         try:

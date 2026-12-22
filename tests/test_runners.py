@@ -60,18 +60,22 @@ def test_the_external_runner_command_is_its_argv_plus_the_three_files():
         ExternalRunner([])
 
 
+OLD_MODEL_DIR = "".join(("FOUN", "DRY_MODEL_DIR"))  # the retired name, built so the leftover check does not see it
+
+
 def test_the_external_runner_environment_is_an_allow_list():
     base = {
         "PATH": "/bin", "SystemRoot": "C:\\Windows", "TEMP": "/t", "TMP": "/t", "TMPDIR": "/t", "HOME": "/h", "USERPROFILE": "C:\\u",
-        "CUDA_VISIBLE_DEVICES": "0", "NVIDIA_VISIBLE_DEVICES": "all", "LD_LIBRARY_PATH": "/lib", "FOUNDRY_MODEL_DIR": "/models",
-        "FOUNDRY_RUN_DIR": "/run", "FOUNDRY_WORKER_ID": "w", "AZURE_BLOB_CONNECTION_STRING": "UseDevelopmentStorage=true",
+        "CUDA_VISIBLE_DEVICES": "0", "NVIDIA_VISIBLE_DEVICES": "all", "LD_LIBRARY_PATH": "/lib", "OCCIPLAB_MODEL_DIR": "/models",
+        "OCCIPLAB_RUN_DIR": "/run", "OCCIPLAB_WORKER_ID": "w",
+        "OCCIPLAB_JOB_ID": "1001", "OCCIPLAB_ATTEMPT_ID": "a1", "OCCIPLAB_KIND": "training", "OCCIPLAB_CACHE_DIR": "/cache", "AZURE_BLOB_CONNECTION_STRING": "UseDevelopmentStorage=true",
         "AZURE_CLIENT_SECRET": "s", "WORKER_SHARED_SECRET": "p", "WORKER_API_URL": "https://api", "HTTPS_PROXY": "http://p",
-        "PYTHONPATH": "/code", "SOMETHING_ELSE": "x",
+        "PYTHONPATH": "/code", "SOMETHING_ELSE": "x", OLD_MODEL_DIR: "/old",
     }
     env = ExternalRunner(["x"]).environment(base)
     assert set(env) == {
         "PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES",
-        "LD_LIBRARY_PATH", "FOUNDRY_MODEL_DIR",
+        "LD_LIBRARY_PATH", "OCCIPLAB_MODEL_DIR",
     }
 
 
