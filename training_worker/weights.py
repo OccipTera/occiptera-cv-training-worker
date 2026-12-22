@@ -1,7 +1,7 @@
 """Where the YOLO base weights and Ultralytics' own files (the plotting font) live.
 
 In the container image they are baked in and the working directory finds them. On a user's machine the connector gives the worker a per-role model
-folder (``FOUNDRY_MODEL_DIR``) that outlives the run: the base weights and the font are fetched into it the first time a run needs them (Ultralytics
+folder (``OCCIPLAB_MODEL_DIR``) that outlives the run: the base weights and the font are fetched into it the first time a run needs them (Ultralytics
 downloads a missing release asset itself, over https) and found there afterwards, so each is downloaded once per machine.
 """
 
@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 def _model_folder(env: MutableMapping[str, str]) -> Path | None:
-    value = (env.get("FOUNDRY_MODEL_DIR") or "").strip()
+    value = (env.get("OCCIPLAB_MODEL_DIR") or "").strip()
     return Path(value) if value else None
 
 

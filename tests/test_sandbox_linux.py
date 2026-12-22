@@ -442,7 +442,7 @@ def test_a_users_computer_is_refused_whatever_the_kernel(monkeypatch):
 
 def test_a_connector_run_is_refused_before_anything_is_downloaded(run, monkeypatch, tmp_path):
     opener = install_stub(monkeypatch, tmp_path)
-    monkeypatch.setenv("FOUNDRY_RUN_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("OCCIPLAB_RUN_DIR", str(tmp_path / "runs"))
     request, _, _ = run
 
     with pytest.raises(NonRetryable) as caught:
