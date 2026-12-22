@@ -22,7 +22,7 @@ from training_worker import runners, sandbox
 
 pytestmark = [pytest.mark.slow, pytest.mark.sandbox, pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the sandbox is Linux only")]
 
-WEIGHTS = Path(os.environ.get("FOUNDRY_MODEL_DIR", "/opt")) / "weights" / "rf-detr-nano.pth"
+WEIGHTS = Path(os.environ.get("OCCIPLAB_MODEL_DIR", "/opt")) / "weights" / "rf-detr-nano.pth"
 
 
 def _view(root: Path) -> None:
