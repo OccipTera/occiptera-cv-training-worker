@@ -171,13 +171,13 @@ def _run_training(ctx: RunContext) -> dict:
             run_request = _prepare_external_request(request, plan, contract, staged, scratch_dir, ctx)
             ctx.emit({
                 "scope": "training", "type": "log", "level": "info", "event": "training.prepared",
-                "message": f"Prepared {staged.summary.label_files} labelled frames and their images.",
+                "message": "Training data is ready.", "data": {"frames": staged.summary.label_files},
             })
         else:
             run_request = request
             ctx.emit({
                 "scope": "training", "type": "log", "level": "info", "event": "training.prepared",
-                "message": f"Prepared {staged.summary.label_files} labelled frames; rebuilding images from the source video.",
+                "message": "Training data is ready.", "data": {"frames": staged.summary.label_files},
             })
         request_file.write_text(json.dumps(run_request), encoding="utf-8")
 
@@ -550,7 +550,7 @@ def stage_training_view(request: dict, scratch_dir: Path, ctx: RunContext, layou
         raise NonRetryable(NO_OUTLINES if summary.left_out else NO_LABELS)
     note = outline_summary_message(summary)
     if note and layout == "yolo-polygons":
-        ctx.emit({"scope": "training", "type": "log", "level": "info", "event": "training.prepared", "message": note})
+        ctx.emit({"scope": "training", "type": "log", "level": "info", "event": "training.prepared", "message": note, "data": {"note": note}})
     ctx.report("preparing", 5.0)
     return StagedView(data_dir, summary, version_dir)
 
@@ -942,6 +942,31 @@ def _external_event(record: dict) -> tuple[str, str, dict] | None:
     return None
 
 
+TRAINING_LINES = {
+    "training.started": "Training started.",
+    "training.progress": "Training in progress.",
+    "training.completed": "Training finished.",
+    "training.failed": "Training failed.",
+}
+
+
+def _with_timing(tail_state: dict, event: str, metadata: dict) -> dict:
+    """Add the time the run has taken and what is left, and mark a finished epoch as a line of its own."""
+    if event != "training.progress":
+        return metadata
+    started = tail_state.setdefault("started_at", time.monotonic())
+    elapsed = time.monotonic() - started
+    out = {**metadata, "stage": "training", "elapsed_seconds": round(elapsed)}
+    percent = metadata.get("percent")
+    if isinstance(percent, (int, float)) and 1.0 <= percent < 100.0:
+        out["eta_seconds"] = round(elapsed * (100.0 - percent) / percent)
+    epoch = metadata.get("epoch")
+    if isinstance(epoch, int) and epoch > tail_state.get("last_epoch", 0):
+        tail_state["last_epoch"] = epoch
+        out["milestone"] = True
+    return out
+
+
 def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids, external: bool = False) -> float:
     """Forward new event lines to the live stream, collect each epoch's metrics, report progress.
 
@@ -961,8 +986,11 @@ def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent,
             level, event, metadata = mapped
             tail_state["seq"] += 1
             published += 1
+            # The runner's own text never reaches the user (it can hold paths and exception text): a fixed sentence
+            # per event goes out, with the numbers the screen renders.
+            metadata = _with_timing(tail_state, event, metadata)
             legacy._publish_training_event(
-                run_id, level, event, str(record.get("message", "")), tenant_id=tenant_id, seq=tail_state["seq"], **metadata,
+                run_id, level, event, TRAINING_LINES.get(event, ""), tenant_id=tenant_id, seq=tail_state["seq"], **metadata,
             )
         value = record.get("percent")
         if isinstance(value, (int, float)):

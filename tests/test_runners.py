@@ -348,7 +348,9 @@ def test_an_external_runner_cannot_forge_lifecycle_events_and_is_capped(tmp_path
 def test_an_external_runner_percent_is_a_progress_event(tmp_path, monkeypatch):
     seen = _published(monkeypatch)
     _consume_events(tmp_path, [{"curated": True, "message": "Epoch 1/3", "percent": 33.0}], True)
-    assert seen == [("info", "training.progress", {"percent": 33.0})]
+    [(level, event, data)] = seen
+    assert (level, event) == ("info", "training.progress")
+    assert data["percent"] == 33.0 and data["stage"] == "training" and "elapsed_seconds" in data
 
 
 def test_the_ultralytics_runner_keeps_its_lifecycle_events(tmp_path, monkeypatch):
