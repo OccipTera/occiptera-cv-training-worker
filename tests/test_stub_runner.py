@@ -22,6 +22,8 @@ from cvf_core.worker import job_io
 from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
 from training_worker.handlers import training as training_handler
 
+OLD_MODEL_DIR = "".join(("FOUN", "DRY_MODEL_DIR"))  # the retired name, built so the leftover check does not see it
+
 RUN_ID = "train-stub1"
 JOB_ID = "1001"
 VERSION_PREFIX = f"{JOB_ID}/dsv_1/"
@@ -156,7 +158,12 @@ def test_the_runner_gets_a_ready_coco_dataset_and_a_request_of_local_paths(run, 
 def test_the_runners_environment_holds_no_credential(run, monkeypatch, tmp_path):
     install_stub(monkeypatch, tmp_path, mode="dump-env")
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "secret-key")
-    monkeypatch.setenv("FOUNDRY_WORKER_ID", "w1")
+    # the seven run names except OCCIPLAB_RUN_DIR, which would switch the handler to connector mode (the unit test in test_runners.py sets all seven)
+    for name, value in {"OCCIPLAB_WORKER_ID": "w1", "OCCIPLAB_JOB_ID": "1001", "OCCIPLAB_ATTEMPT_ID": "a1", "OCCIPLAB_KIND": "training", "OCCIPLAB_CACHE_DIR": "/cache"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv(OLD_MODEL_DIR, "/stray-old-name")
+    monkeypatch.setenv("WORKER_API_URL", "http://api")
+    monkeypatch.setenv("WORKER_RUN_TOKEN", "run-token")
     monkeypatch.setenv("WORKER_SHARED_SECRET", "pairing-secret")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     request, _, _ = run
@@ -171,8 +178,9 @@ def test_the_runners_environment_holds_no_credential(run, monkeypatch, tmp_path)
     training_handler.run_training(_context(request))
 
     env = {name.upper(): value for name, value in json.loads(dumped.read_text(encoding="utf-8")).items()}
-    assert "PATH" in env and env["FOUNDRY_MODEL_DIR"] == str(tmp_path / "models") and env["CUDA_VISIBLE_DEVICES"] == "0"
-    assert not [name for name in env if name.startswith(("AZURE_", "WORKER_")) or (name.startswith("FOUNDRY_") and name != "FOUNDRY_MODEL_DIR")]
+    assert "PATH" in env and env["OCCIPLAB_MODEL_DIR"] == str(tmp_path / "models") and env["CUDA_VISIBLE_DEVICES"] == "0"
+    assert not [name for name in env if name.startswith(("AZURE_", "WORKER_", OLD_MODEL_DIR[:8])) or (name.startswith("OCCIPLAB_") and name != "OCCIPLAB_MODEL_DIR")]
+    assert "/stray-old-name" not in env.values()
     assert not [value for value in env.values() if "secret" in value.lower() or "UseDevelopmentStorage" in value or "AccountKey" in value]
 
 

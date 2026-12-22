@@ -20,7 +20,7 @@ from cvf_core.worker.children import child_command
 # The only variables an external runner inherits: where programs and temporary files are, the GPU libraries,
 # and the folder the worker keeps downloaded weights in. Nothing else, so no credential and no setting.
 EXTERNAL_ENV_NAMES = frozenset({
-    "PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LD_LIBRARY_PATH", "FOUNDRY_MODEL_DIR",
+    "PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LD_LIBRARY_PATH", "OCCIPLAB_MODEL_DIR",
 })
 EXTERNAL_ENV_PREFIXES = ("CUDA_", "NVIDIA_")
 

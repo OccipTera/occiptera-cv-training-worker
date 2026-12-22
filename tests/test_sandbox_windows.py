@@ -347,7 +347,7 @@ def test_a_container_that_cannot_be_made_never_runs_the_runner(run, monkeypatch,
     marker = tmp_path / "ran.txt"
     monkeypatch.setitem(training_handler.resolve_family.__globals__["RUNNERS"], "stub", _marker_runner(marker, confined_python))
     if connector:
-        monkeypatch.setenv("FOUNDRY_RUN_DIR", str(tmp_path / "runs"))
+        monkeypatch.setenv("OCCIPLAB_RUN_DIR", str(tmp_path / "runs"))
 
     def refuse(name):
         raise windows.WindowsSandboxError("creating the container profile failed (0x80070005)")

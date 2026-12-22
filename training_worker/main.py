@@ -28,7 +28,7 @@ def announce_sandbox() -> None:
     removed = sandbox.remove_leftovers()  # a crashed run's container profile (Windows); nothing elsewhere
     if removed:
         print(f"[training worker] removed {removed} runner container(s) a crashed run left behind", flush=True)
-    print(f"[training worker] {sandbox.available(connector=bool(env_str("FOUNDRY_RUN_DIR"))).line()}", flush=True)
+    print(f"[training worker] {sandbox.available(connector=bool(env_str("OCCIPLAB_RUN_DIR"))).line()}", flush=True)
 
 
 def main() -> None:
