@@ -96,14 +96,15 @@ RUN useradd --uid 10001 --create-home app
 
 COPY --from=build /opt/venv /opt/venv
 COPY --from=build /opt/ultralytics-config /opt/ultralytics-config
-COPY --from=build /opt/weights /opt/weights
+# Owned by app at copy time: a later chown -R would store every weight file a second time in its own layer.
+COPY --from=build --chown=app /opt/weights /opt/weights
 
 # Ultralytics resolves "yolov8n.pt" in its working directory (/opt), so link each weight there (hard links:
 # no second copy). It also creates runs/ and datasets/ there, and /scratch holds downloaded training data
 # and models (mount a volume on it), so the runtime user must own all of these.
 RUN for f in /opt/weights/*.pt; do ln "$f" /opt/; done \
     && mkdir -p /scratch /opt/runs /opt/datasets \
-    && chown -R app /scratch /opt/weights /opt/runs /opt/datasets /opt/ultralytics-config
+    && chown -R app /scratch /opt/runs /opt/datasets /opt/ultralytics-config
 
 COPY training_worker/ /opt/training_worker/
 # No local defaults in the image: the package's appsettings.json points at the emulators and is left out of the build. A
