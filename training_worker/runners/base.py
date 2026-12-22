@@ -6,7 +6,7 @@ protocol v1, ``cvf_core.domain.runner_protocol``). Two kinds exist:
 * ``ModuleRunner``: code that ships in this worker's own image or bundle (``train_yolo.py``). It starts
   exactly as it always has, with the worker's environment, and keeps its own storage-free request.
 * ``ExternalRunner``: third-party code. It starts with an allow-listed environment, so it holds no Azure,
-  storage, pairing or Foundry credential, and it sees local paths only. Everything it writes is untrusted.
+  storage, pairing or OccipLab credential, and it sees local paths only. Everything it writes is untrusted.
 """
 
 from __future__ import annotations

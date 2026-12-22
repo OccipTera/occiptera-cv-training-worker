@@ -38,11 +38,11 @@ $python = Join-Path $BaseLayer 'python\python.exe'
 foreach ($p in @($python, (Join-Path $RoleLayer 'site-packages'), (Join-Path $repo 'training_worker\sandbox\windows.py'))) {
     if (-not (Test-Path $p)) { throw "Not found: $p" }
 }
-$work = Join-Path $env:ProgramData ('cvfoundry-check310-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$work = Join-Path $env:ProgramData ('occiplab-check310-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 foreach ($layer in @($BaseLayer, $RoleLayer)) {
     if ((Get-Item -LiteralPath $layer).PSIsContainer -eq $false -or (Split-Path -Leaf (Split-Path -Parent $layer)) -ne 'layers') { throw "$layer is not a layer folder (expected a folder directly under the connector's layers folder)." }
 }
-$taskName = 'CVFoundry-Check310'
+$taskName = 'OccipLab-Check310'
 $granted = New-Object System.Collections.Generic.List[string]
 $capSid = $null
 
