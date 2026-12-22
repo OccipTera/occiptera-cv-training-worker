@@ -156,11 +156,20 @@ def main() -> int:
             time.sleep(3600)
 
     weights = os.path.join(out_dir, "best.pt")
-    with open(weights, "wb") as stream:
-        # A zip header, as torch.save writes: the worker refuses an external runner's weights that are not a zip archive.
-        stream.write(b"w" * 1024 if mode == "non-zip-weights" else b"PK\x03\x04" + b"w" * 1020)
+    if mode == "non-zip-weights":
+        with open(weights, "wb") as stream:
+            stream.write(b"w" * 1024)
+    else:
+        # A zip holding a plain pickle, as torch.save writes: the worker refuses weights that are not a safe zip checkpoint.
+        import pickle
+        import zipfile
+        from collections import OrderedDict
+
+        with zipfile.ZipFile(weights, "w") as archive:
+            archive.writestr("archive/data.pkl", pickle.dumps(OrderedDict(w=[1.0, 2.0]), protocol=2))
         if mode == "huge-weights":
-            stream.truncate(2 * 1024 ** 3)  # a sparse file over the 1 GiB limit
+            with open(weights, "r+b") as stream:
+                stream.truncate(2 * 1024 ** 3)  # a sparse file over the 1 GiB limit
     with open(os.path.join(out_dir, "metrics-series.json"), "w", encoding="utf-8") as stream:
         json.dump({"type": "metrics-series", "version": 1, "epochs": epochs, "final": {"map5095": 0.5}, "bestEpoch": 3}, stream)
     with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as stream:

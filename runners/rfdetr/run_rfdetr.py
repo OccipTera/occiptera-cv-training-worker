@@ -165,9 +165,12 @@ def build_roboflow_layout(data_dir: Path, out_root: Path) -> dict:
         images = []
         for image in document["images"]:
             name = str(image["file_name"]).replace("\\", "/")
-            if name.startswith("/") or ".." in name.split("/"):
+            if name.startswith("/") or ".." in name.split("/") or (len(name) > 1 and name[1] == ":"):
                 raise RequestError("an image name leaves the data folder")
-            images.append({**image, "file_name": str((data_dir / name).resolve())})
+            resolved = (data_dir / name).resolve()
+            if data_dir.resolve() not in resolved.parents:
+                raise RequestError("an image name leaves the data folder")
+            images.append({**image, "file_name": str(resolved)})
         folder = Path(out_root) / target
         folder.mkdir(parents=True, exist_ok=True)
         with open(folder / "_annotations.coco.json", "w", encoding="utf-8") as stream:

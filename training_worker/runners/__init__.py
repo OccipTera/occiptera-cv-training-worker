@@ -15,6 +15,7 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from cvf_core.domain.training_contract import TrainingContract
+from cvf_core.worker.envconfig import env_str
 from training_worker import training_service as legacy
 from training_worker.runners.base import ExternalRunner, ModuleRunner, Runner
 
@@ -44,7 +45,7 @@ def external_runner_home(runner_id: str, *, prefix: str | None = None, connector
     and the ``site`` folder exist. A ``cvf_runners`` found anywhere else (a ``PYTHONPATH`` entry, a working folder) is never used.
     """
     prefix = sys.prefix if prefix is None else prefix
-    connector = bool(os.environ.get("FOUNDRY_RUN_DIR")) if connector is None else connector
+    connector = bool(env_str("FOUNDRY_RUN_DIR")) if connector is None else connector
     package = locate("cvf_runners")
     if package is None:
         return None
@@ -67,6 +68,9 @@ def _rfdetr_runner(**kwargs) -> ExternalRunner | None:
     read_paths = [prefix, *([base] if base != prefix else []), home.parent.parent]
     # No folder the sandbox opens for reading may be, or contain, this worker's own code, the run's temporary files or a home folder.
     forbidden = [Path(tempfile.gettempdir()).resolve(), Path("/scratch"), Path.home().resolve()]
+    for variable in ("FOUNDRY_RUN_DIR", "FOUNDRY_MODEL_DIR"):
+        if env_str(variable):
+            forbidden.append(Path(env_str(variable)).resolve())
     for name in ("training_worker", "cvf_core"):
         package = _package_dir(name)
         if package is not None:

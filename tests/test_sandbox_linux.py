@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 from stub_support import install_stub
-from test_stub_runner import STUB_WEIGHTS, _context, run  # noqa: F401 - ``run`` is a fixture shared with the stub tests
+from test_stub_runner import _context, run  # noqa: F401 - ``run`` is a fixture shared with the stub tests
 
 import training_worker
 from cvf_core.worker.runner import NonRetryable
@@ -66,7 +66,7 @@ def test_a_normal_run_completes_inside_the_sandbox_and_says_so(run, monkeypatch,
     result = training_handler.run_training(_context(request))
 
     assert result["results"] == ["metrics-series"]
-    assert blob.download_bytes(settings.blob.training_container, request["artifact_key"]) == STUB_WEIGHTS
+    assert blob.download_bytes(settings.blob.training_container, request["artifact_key"]) .startswith(b"PK\x03\x04")
     line = next(row for row in capsys.readouterr().out.splitlines() if "sandbox applied" in row)
     assert "abi=" in line and "net=seccomp" in line and "start_ms=" in line
     assert str(tmp_path) not in line  # the line names no path

@@ -7,7 +7,7 @@ attrs	MIT
 av	BSD-3-Clause
 click	BSD-3-Clause
 defusedxml	Python Software Foundation License
-faster-coco-eval	?
+faster-coco-eval	Apache-2.0
 frozenlist	Apache-2.0
 hf-xet	Apache-2.0
 httpcore2	BSD-3-Clause
@@ -32,9 +32,9 @@ safetensors	Apache Software License
 shellingham	ISC License (ISCL)
 simplejpeg	MIT
 supervision	MIT
-tokenizers	?
+tokenizers	Apache-2.0
 tomlkit	MIT
-torch-hungarian	?
+torch-hungarian	Apache-2.0
 torchmetrics	Apache Software License
 transformers	Apache 2.0 License
 truststore	MIT

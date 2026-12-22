@@ -24,7 +24,6 @@ import pytest
 from stub_support import install_stub
 from test_stub_runner import (  # noqa: F401 - ``run`` is a fixture shared with the stub tests
     RUN_ID,
-    STUB_WEIGHTS,
     _context,
     run,
 )
@@ -148,7 +147,7 @@ def test_a_normal_run_completes_inside_the_container_and_leaves_no_profile(run, 
     result = training_handler.run_training(_context(request))
 
     assert result["results"] == ["metrics-series"]
-    assert blob.download_bytes(settings.blob.training_container, request["artifact_key"]) == STUB_WEIGHTS
+    assert blob.download_bytes(settings.blob.training_container, request["artifact_key"]) .startswith(b"PK\x03\x04")
     out = capsys.readouterr().out
     line = next(row for row in out.splitlines() if "sandbox applied" in row)
     assert "mode=appcontainer" in line and "start_ms=" in line

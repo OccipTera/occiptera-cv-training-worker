@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "runners" / "rfdetr"
 FORBIDDEN = re.compile(r"\b(AGPL|GPL|PML|Affero)\b", re.IGNORECASE)
 NEVER = {"rfdetr-plus", "rfdetr_plus"}
+# Pulled in by supervision for video decoding the runner never uses (PyAV bundles FFmpeg, whose licence terms vary by build); the smoke run passes without it.
+LEFT_OUT = {"av"}
 
 
 def normal(name: str) -> str:
@@ -47,7 +49,7 @@ def main() -> int:
          "-c", str(ROOT / "bundle.lock.txt")], capture_output=True, text=True, check=True, cwd=ROOT).stdout
     worker = entries((ROOT / "bundle.lock.txt").read_text(encoding="utf-8"))
     table = licences(RUNNER / "requirements.lock")
-    kept = {n: lines for n, lines in entries(full).items() if n not in worker}
+    kept = {n: lines for n, lines in entries(full).items() if n not in worker and n not in LEFT_OUT}
     if NEVER & set(kept):
         print("rfdetr_plus must never be in the lock", file=sys.stderr)
         return 1
@@ -58,7 +60,7 @@ def main() -> int:
     ]
     for name in sorted(kept):
         licence = table.get(name)
-        if licence is None or FORBIDDEN.search(licence):
+        if not licence or licence.strip() in ("?", "") or FORBIDDEN.search(licence):
             print(f"{name}: licence {licence!r} is unknown or not allowed; add it to licences.tsv after reading it", file=sys.stderr)
             return 1
         head, *hashes = kept[name]

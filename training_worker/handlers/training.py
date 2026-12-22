@@ -16,6 +16,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import stat
@@ -647,6 +648,47 @@ MAX_EXTERNAL_WEIGHTS_BYTES = 1024 ** 3
 _ZIP_MAGIC = b"PK\x03\x04"
 
 
+# What a torch.save checkpoint of tensors, plain dicts and lists may name: nothing else is imported when it is loaded.
+_ALLOWED_GLOBALS = {
+    ("collections", "OrderedDict"), ("torch._utils", "_rebuild_tensor_v2"), ("torch._utils", "_rebuild_parameter"),
+    ("torch", "Size"), ("torch", "device"),
+}
+_STORAGE = re.compile(r"torch\.(Float|Double|Half|BFloat16|Long|Int|Short|Char|Byte|Bool|Complex(Float|Double))Storage")
+
+
+def _unsafe_pickle(path: Path) -> str | None:
+    """None when every pickle in the zip names only the globals a tensor checkpoint needs; otherwise the reason (what ``weights_only`` would refuse)."""
+    import pickletools
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as archive:
+            members = [m for m in archive.infolist() if m.filename.endswith(".pkl")]
+            if not members or sum(m.file_size for m in members) > 64 * 1024 * 1024:
+                return "the weights file holds no checkpoint, or its index is too large"
+            for member in members:
+                strings: list[str] = []
+                for opcode, argument, _ in pickletools.genops(archive.read(member)):
+                    if opcode.name in ("SHORT_BINUNICODE", "BINUNICODE", "UNICODE", "BINUNICODE8"):
+                        strings.append(str(argument))
+                        continue
+                    elif opcode.name == "STACK_GLOBAL":
+                        module, name = strings[-2:] if len(strings) >= 2 else ("", "")
+                    elif opcode.name in ("GLOBAL", "INST"):
+                        module, _, name = str(argument).replace(" ", ".").rpartition(".")
+                    elif opcode.name in ("OBJ", "BUILD", "NEWOBJ", "NEWOBJ_EX", "EXT1", "EXT2", "EXT4"):
+                        if opcode.name.startswith("EXT"):
+                            return "the weights file names an extension object"
+                        continue
+                    else:
+                        continue
+                    if (module, name) not in _ALLOWED_GLOBALS and not _STORAGE.fullmatch(f"{module}.{name}"):
+                        return "the weights file would run code when loaded"
+    except (OSError, ValueError, zipfile.BadZipFile, IndexError, MemoryError):
+        return "the weights file is not a readable checkpoint"
+    return None
+
+
 def _check_external_weights(path, run_id: str) -> None:
     """An external runner's weights file is third-party output that users download: a zip archive (what ``torch.save`` writes) of at most 1 GiB."""
     reason = None
@@ -659,6 +701,8 @@ def _check_external_weights(path, run_id: str) -> None:
             with open(path, "rb") as stream:
                 if stream.read(4) != _ZIP_MAGIC:
                     reason = "the weights file is not a zip archive"
+            if reason is None:
+                reason = _unsafe_pickle(Path(path))
     except OSError:
         reason = "the weights file cannot be read"
     if reason:

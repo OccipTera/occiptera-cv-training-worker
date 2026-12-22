@@ -247,4 +247,5 @@ def test_the_lock_hashes_every_line_and_has_no_rfdetr_plus():
     for entry in entries:
         assert "--hash=sha256:" in entry, entry.splitlines()[0]
     assert not re.search(r"^\s*rfdetr[-_]plus", text, re.IGNORECASE | re.MULTILINE)
+    assert not re.search(r"^av==", text, re.MULTILINE)
     assert re.search(r"^rfdetr==1\.13\.2", text, re.MULTILINE)
