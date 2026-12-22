@@ -289,3 +289,19 @@ def test_the_lock_hashes_every_line_and_has_no_rfdetr_plus():
     assert not re.search(r"^\s*rfdetr[-_]plus", text, re.IGNORECASE | re.MULTILINE)
     assert not re.search(r"^av==", text, re.MULTILINE)
     assert re.search(r"^rfdetr==1\.13\.2", text, re.MULTILINE)
+
+
+def test_a_machine_with_no_home_folder_still_registers_the_runner(tmp_path, monkeypatch):
+    from training_worker import runners
+
+    prefix, packages, home = _layout(tmp_path)
+    monkeypatch.setattr(runners, "external_runner_home", lambda *a, **k: home.resolve())
+    monkeypatch.setattr(runners.tempfile, "gettempdir", lambda: str(tmp_path.parent / "no-such-temp-root"))
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "base_prefix", str(prefix))
+
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(runners.Path, "home", staticmethod(no_home))
+    assert runners._rfdetr_runner(prefix=str(prefix)) is not None
