@@ -12,17 +12,30 @@ stays inside the run's output folder.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
+import math
 import os
+import shutil
 import signal
 import stat
 import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from cvf_core.domain.catalog import load_catalog
+from cvf_core.domain.model_package import (
+    MANIFEST_FILE,
+    MAX_METRICS,
+    PACKAGE_DIR,
+    FileEntry,
+    build_manifest,
+    model_class_names,
+    sha256_file,
+)
 from cvf_core.domain.runner_protocol import (
     MAX_EVENT_LINE_BYTES,
     external_request,
@@ -246,8 +259,9 @@ def _run_training(ctx: RunContext) -> dict:
             weights = result.best_weights_file if result is not None else None
             if weights is None and runner.external:
                 raise NonRetryable(RESULT_MISMATCH)
-            _publish_weights(request, run_id, {"bestWeightsFile": str(weights)} if weights else {}, model_out)
+            weights_path = _publish_weights(request, run_id, {"bestWeightsFile": str(weights)} if weights else {}, model_out)
             uploaded = _publish_results(request, run_id, model_out)
+            _publish_package(request, run_id, plan, contract, staged, weights_path, result, scratch_dir)
             container = str(request.get("artifact_container") or request.get("data_container") or "")
             return {
                 "modelPath": f"blob://{container}/{request.get('artifact_key')}",
@@ -627,19 +641,22 @@ def _fetch_source_video(request: dict, scratch_dir: Path, run_id: str) -> None:
     request["source_video"] = {**source_video, "local_path": str(target)}
 
 
-def _publish_weights(request: dict, run_id: str, result: dict, out_dir: Path | None = None) -> None:
+def _publish_weights(request: dict, run_id: str, result: dict, out_dir: Path | None = None) -> Path | None:
     """Upload the best weights the training process left behind, to the key the run id dictates.
 
     With ``out_dir`` (the run's output folder) the file must be a regular file inside it, whatever runner wrote the path.
+    Returns the path that was uploaded (the package hashes exactly that file), or None when no weights were handed over.
     """
     from cvf_core.blob import StagingArea, keys
     from cvf_core.settings import load_worker_settings
 
     weights = result.get("bestWeightsFile")
     if not weights:
-        return  # an older training process published them itself
+        return None  # an older training process published them itself
     path = Path(str(weights))
     if out_dir is not None:
+        if path.is_symlink():
+            raise NonRetryable(RESULT_MISMATCH)
         try:
             path.resolve().relative_to(out_dir.resolve())
         except (OSError, ValueError):
@@ -651,6 +668,108 @@ def _publish_weights(request: dict, run_id: str, result: dict, out_dir: Path | N
     if request.get("artifact_key") != artifact_key or not container:
         raise NonRetryable(RESULT_MISMATCH)
     StagingArea(legacy_blob_client(), load_worker_settings()).publish_file(container, artifact_key, path)
+    return path
+
+
+PACKAGE_FAILED = "The trained model could not be saved with its details, so the run failed. Start it again."
+# Each small package upload is tried this many times; the pauses between tries (a run can hold hours of training).
+PACKAGE_UPLOAD_TRIES = 3
+PACKAGE_RETRY_SECONDS = (1.0, 3.0)
+PACKAGE_WEIGHTS_BLOB = "models/best.pt"
+
+
+def _upload_package_file(client, container: str, key: str, source: Path | bytes, content_type: str) -> None:
+    """Upload one small file of the package, trying again after a short pause; the last failure is raised."""
+    for attempt in range(PACKAGE_UPLOAD_TRIES):
+        try:
+            if isinstance(source, bytes):
+                client.upload_stream(io.BytesIO(source), container, key, content_type=content_type, size_hint=len(source))
+            else:
+                with source.open("rb") as stream:
+                    client.upload_stream(stream, container, key, content_type=content_type, size_hint=source.stat().st_size)
+            return
+        except Exception:  # noqa: BLE001 - tried again, then the caller fails the run with a fixed message
+            if attempt + 1 >= PACKAGE_UPLOAD_TRIES:
+                raise
+            time.sleep(PACKAGE_RETRY_SECONDS[min(attempt, len(PACKAGE_RETRY_SECONDS) - 1)])
+
+
+def _package_metrics(contract, family_id: str, result) -> dict[str, float]:
+    """The result's metrics the contract names for the family: finite numbers, at most MAX_METRICS of them."""
+    allowed = set(contract.metric_ids_for(family_id))
+    found = getattr(result, "metrics", None) or {}
+    kept: dict[str, float] = {}
+    for key, value in found.items():
+        if key in allowed and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and abs(value) < 2**53:
+            kept[key] = float(value)
+        if len(kept) >= MAX_METRICS:
+            break
+    return kept
+
+
+def _publish_package(request: dict, run_id: str, plan, contract, staged, weights_path: Path | None, result, scratch_dir: Path) -> None:
+    """Write the run's model package: its licence files, then ``model.json`` last. A failure fails the run.
+
+    Everything in the document comes from this worker's side (the plan, the request, the staged version and the bytes
+    uploaded as weights); nothing the runner wrote except those weights is read, and any ``model.json`` or ``licence.json`` it
+    left behind is ignored. Nothing is written when no weights were handed over or the run has no dataset version.
+    """
+    if weights_path is None:
+        return
+    if not request.get("version_id"):
+        print(f"[training {run_id}] no model package: the run has no dataset version", flush=True)
+        return
+    from cvf_core.blob import keys
+    from cvf_core.domain.catalog import load_catalog as core_catalog
+    from cvf_core.domain.licences import licence_files
+    from cvf_core.domain.training_prep import dataset_class_names
+
+    staging = Path(tempfile.mkdtemp(dir=scratch_dir, prefix="package-"))
+    try:
+        container = str(request.get("artifact_container") or request.get("data_container") or "")
+        if not container:
+            raise ValueError("no container")
+        client = legacy_blob_client()
+        artifact = contract.family(plan.family).artifact
+        parameters = validate_parameters(
+            contract, plan.family, resolve_parameters(contract, plan.family, None, request.get("parameters"))[0]
+        )
+        size, digest = sha256_file(weights_path)
+        files = [FileEntry(f"weights/{artifact.weights_file}", PACKAGE_WEIGHTS_BLOB, size, digest, "weights")]
+        # A model this worker's catalogue does not know gets no licence entries (the API regenerates the licence anyway);
+        # any other failure of the licence files (a text that is not bundled) fails the run.
+        known = core_catalog().training_model(str(request["modelId"])) is not None
+        documents = licence_files(str(request["modelId"]), run_id) if known else {}
+        for name, data in documents.items():
+            target = staging / name
+            target.write_bytes(data)
+            file_size, file_digest = sha256_file(target)
+            rel = f"licence/{name}"
+            files.append(FileEntry(rel, PACKAGE_DIR + rel, file_size, file_digest, "licence"))
+            kind = "application/json" if name.endswith(".json") else "text/plain; charset=utf-8"
+            _upload_package_file(client, container, keys.package_key(run_id, rel), target, kind)
+        manifest = build_manifest(
+            run_id=run_id,
+            base_model=str(request["modelId"]),
+            family=plan.family,
+            task=plan.task,
+            weights_file=artifact.weights_file,
+            weights_format=artifact.format,
+            class_names=model_class_names(dataset_class_names(staged.version_dir)),
+            input_size=parameters["imageSize"],
+            metrics=_package_metrics(contract, plan.family, result),
+            job_id=str(request["dataset_job_id"]),
+            version_id=str(request["version_id"]),
+            files=files,
+            created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        body = json.dumps(manifest).encode("utf-8")
+        _upload_package_file(client, container, keys.package_key(run_id, MANIFEST_FILE), body, "application/json")
+    except Exception as exc:  # noqa: BLE001 - the run id and the class only: a storage error's text can carry a URL
+        print(f"[training {run_id}] the model package could not be written: {type(exc).__name__}", flush=True)
+        raise NonRetryable(PACKAGE_FAILED) from None
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def legacy_blob_client():
