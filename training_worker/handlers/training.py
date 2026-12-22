@@ -259,6 +259,8 @@ def _run_training(ctx: RunContext) -> dict:
             weights = result.best_weights_file if result is not None else None
             if weights is None and runner.external:
                 raise NonRetryable(RESULT_MISMATCH)
+            if runner.external:
+                _check_external_weights(weights, run_id)
             weights_path = _publish_weights(request, run_id, {"bestWeightsFile": str(weights)} if weights else {}, model_out)
             uploaded = _publish_results(request, run_id, model_out)
             _publish_package(request, run_id, plan, contract, staged, weights_path, result, scratch_dir)
@@ -639,6 +641,29 @@ def _fetch_source_video(request: dict, scratch_dir: Path, run_id: str) -> None:
     except BlobModifiedError as exc:
         raise NonRetryable(classify_training_error("The source video changed after it was checked (video.modified).")) from exc
     request["source_video"] = {**source_video, "local_path": str(target)}
+
+
+MAX_EXTERNAL_WEIGHTS_BYTES = 1024 ** 3
+_ZIP_MAGIC = b"PK\x03\x04"
+
+
+def _check_external_weights(path, run_id: str) -> None:
+    """An external runner's weights file is third-party output that users download: a zip archive (what ``torch.save`` writes) of at most 1 GiB."""
+    reason = None
+    try:
+        if path is None or not Path(path).is_file():
+            reason = "there is no weights file"
+        elif Path(path).stat().st_size > MAX_EXTERNAL_WEIGHTS_BYTES:
+            reason = "the weights file is larger than 1 GiB"
+        else:
+            with open(path, "rb") as stream:
+                if stream.read(4) != _ZIP_MAGIC:
+                    reason = "the weights file is not a zip archive"
+    except OSError:
+        reason = "the weights file cannot be read"
+    if reason:
+        print(f"[training {run_id}] runner output refused: {reason}", flush=True)
+        raise NonRetryable(RESULT_MISMATCH)
 
 
 def _publish_weights(request: dict, run_id: str, result: dict, out_dir: Path | None = None) -> Path | None:

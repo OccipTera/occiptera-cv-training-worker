@@ -1,0 +1,13 @@
+# RF-DETR's own libraries, installed into this runner's site folder (cvf_runners/rfdetr/site); the worker's own environment is not changed.
+# This is rfdetr[train] without roboflow, hotcoco, vernier, av and pyarrow (dataset download, upload and video helpers the runner never calls:
+# the runner trains from a local COCO folder). Never add rfdetr_plus (Roboflow's PML 1.0 licence). Regenerate the lock with
+#   python scripts/make_rfdetr_lock.py
+rfdetr==1.13.2
+peft
+pytorch_lightning!=2.6.2,!=2.6.3,<3,>=2.6
+torchmetrics[detection]<1.9.0,>=1.8.2
+faster-coco-eval>=1.7.2
+ultrafast-pycocotools<0.2,>=0.1.13
+pycocotools
+simplejpeg<2,>=1.9
+torch-hungarian<0.2.0,>=0.1.0

@@ -24,7 +24,8 @@ from training_worker.runners import (
 
 def test_every_runner_the_shipped_contract_names_is_registered():
     contract = load_training_contract()
-    assert {family.runner for family in contract.families} <= set(runners.RUNNERS)
+    # rfdetr is registered only where its runner folder was built in (the image, the bundle): tests/test_rfdetr_runner.py covers the guard.
+    assert {family.runner for family in contract.families} - {"rfdetr"} <= set(runners.RUNNERS)
 
 
 def test_the_runner_comes_from_the_contract_family():

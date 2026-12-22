@@ -1,0 +1,43 @@
+accelerate	Apache Software License
+aiohappyeyeballs	Python Software Foundation License
+aiohttp	Apache-2.0 AND MIT
+aiosignal	Apache Software License
+annotated-doc	MIT
+attrs	MIT
+av	BSD-3-Clause
+click	BSD-3-Clause
+defusedxml	Python Software Foundation License
+faster-coco-eval	?
+frozenlist	Apache-2.0
+hf-xet	Apache-2.0
+httpcore2	BSD-3-Clause
+httpx2	BSD-3-Clause
+httpx2-jsfetch	BSD-3-Clause
+huggingface-hub	Apache Software License
+kernels	Apache-2.0
+lightning-utilities	Apache-2.0
+markdown-it-py	MIT License
+mdurl	MIT License
+multidict	Apache-2.0
+peft	Apache Software License
+propcache	Apache-2.0
+pycocotools	FreeBSD
+pydeprecate	Apache-2.0
+pygments	BSD-2-Clause
+pytorch-lightning	Apache Software License
+regex	Apache-2.0 AND CNRI-Python
+rfdetr	Apache Software License
+rich	MIT License
+safetensors	Apache Software License
+shellingham	ISC License (ISCL)
+simplejpeg	MIT
+supervision	MIT
+tokenizers	?
+tomlkit	MIT
+torch-hungarian	?
+torchmetrics	Apache Software License
+transformers	Apache 2.0 License
+truststore	MIT
+typer	MIT
+ultrafast-pycocotools	BSD License
+yarl	Apache-2.0

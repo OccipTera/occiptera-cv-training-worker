@@ -43,7 +43,7 @@ def test_every_package_the_image_pins_has_the_same_version_in_the_bundle():
 
 
 def test_the_bundle_config_uses_only_keys_the_builder_knows():
-    known = {"role", "entryModule", "python", "lockFile", "torch", "codePackages", "extraFiles", "minConnectorVersion"}
+    known = {"role", "entryModule", "python", "lockFile", "torch", "codePackages", "extraFiles", "minConnectorVersion", "requireHashes", "runnerEnvironments"}
     assert set(_config()) <= known
 
 

@@ -7,7 +7,12 @@ not registered fails before anything is downloaded.
 
 from __future__ import annotations
 
+import os
+import sys
+import tempfile
 from dataclasses import dataclass
+from importlib.util import find_spec
+from pathlib import Path
 
 from cvf_core.domain.training_contract import TrainingContract
 from training_worker import training_service as legacy
@@ -15,10 +20,70 @@ from training_worker.runners.base import ExternalRunner, ModuleRunner, Runner
 
 __all__ = ["ExternalRunner", "FamilyPlan", "ModuleRunner", "RUNNERS", "Runner", "UnsupportedFamilyError", "resolve_family", "runner_for"]
 
+def _within(path: Path, folder: Path) -> bool:
+    return path == folder or folder in path.parents
+
+
+def _package_dir(name: str) -> Path | None:
+    try:
+        spec = find_spec(name)
+    except (ImportError, ValueError):
+        return None
+    if spec is None:
+        return None
+    places = list(spec.submodule_search_locations or []) or ([spec.origin] if spec.origin else [])
+    return Path(places[0]).resolve() if places else None
+
+
+def external_runner_home(runner_id: str, *, prefix: str | None = None, connector: bool | None = None, locate=_package_dir) -> Path | None:
+    """The folder of an external runner's own files (``cvf_runners/<id>``), or None when it must not be registered.
+
+    The runner ships inside the image or the bundle's role layer, in its own ``site`` folder beside its script. It is registered only
+    when that folder is where the build put it: the package ``cvf_runners`` is in a ``site-packages`` folder that belongs to this
+    installation (under ``sys.prefix``, or on a connector the folder that also holds the worker's own libraries), and the script
+    and the ``site`` folder exist. A ``cvf_runners`` found anywhere else (a ``PYTHONPATH`` entry, a working folder) is never used.
+    """
+    prefix = sys.prefix if prefix is None else prefix
+    connector = bool(os.environ.get("FOUNDRY_RUN_DIR")) if connector is None else connector
+    package = locate("cvf_runners")
+    if package is None:
+        return None
+    home = package / runner_id
+    site_packages = package.parent
+    if site_packages.name != "site-packages" or not (home / f"run_{runner_id}.py").is_file() or not (home / "site").is_dir():
+        return None
+    if not _within(site_packages, Path(prefix).resolve()):
+        library = locate("pydantic")  # a package of the worker's own lock: the same folder means the same installation
+        if not (connector and library is not None and library.parent == site_packages):
+            return None
+    return home
+
+
+def _rfdetr_runner(**kwargs) -> ExternalRunner | None:
+    home = external_runner_home("rfdetr", **kwargs)
+    if home is None:
+        return None
+    prefix, base = Path(sys.prefix if kwargs.get("prefix") is None else kwargs["prefix"]).resolve(), Path(sys.base_prefix).resolve()
+    read_paths = [prefix, *([base] if base != prefix else []), home.parent.parent]
+    # No folder the sandbox opens for reading may be, or contain, this worker's own code, the run's temporary files or a home folder.
+    forbidden = [Path(tempfile.gettempdir()).resolve(), Path("/scratch"), Path.home().resolve()]
+    for name in ("training_worker", "cvf_core"):
+        package = _package_dir(name)
+        if package is not None:
+            forbidden.append(package)
+    for read in read_paths:
+        if any(_within(blocked, read) for blocked in forbidden):
+            return None
+    return ExternalRunner([sys.executable, "-I", str(home / "run_rfdetr.py")], read_paths=[str(path) for path in read_paths], shared_memory=True)
+
+
 # The registry: one entry per runner id the contract may name. A new external runner is one entry here.
 RUNNERS: dict[str, Runner] = {
     "ultralytics": ModuleRunner("training_worker.train_yolo", legacy.WORKER_SCRIPT),
 }
+_rfdetr = _rfdetr_runner()
+if _rfdetr is not None:
+    RUNNERS["rfdetr"] = _rfdetr
 
 
 class UnsupportedFamilyError(ValueError):

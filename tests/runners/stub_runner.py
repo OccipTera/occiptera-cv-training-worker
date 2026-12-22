@@ -3,7 +3,7 @@
 Run as ``python -I stub_runner.py <request.json> <result.json> <events.jsonl>`` (runner protocol v1). It checks
 the COCO layout the handler staged, writes three epochs of events, a metrics-series document, the documents
 manifest, a 1 KB weights file and the result. The request field ``stub_mode`` (a test adds it) picks a failure:
-``crash``, ``hang``, ``weights-outside``, ``oversize-line``; ``dump-env`` writes its environment to ``env.json``.
+``crash``, ``hang``, ``weights-outside``, ``oversize-line``, ``non-zip-weights``, ``huge-weights``; ``dump-env`` writes its environment to ``env.json``.
 ``plant-best``, ``plant-model-out``, ``plant-events`` and ``plant-result`` replace a file or folder the worker reads with a link to
 ``stub_link`` (a test passes it; they only work where nothing confines the stub). ``probe`` is the hostile mode: it tries each action in the request's ``stub_probe`` (see ``run_probe``), records what the
 operating system answered in ``probe.json`` beside the weights, and then finishes as a normal run.
@@ -157,7 +157,10 @@ def main() -> int:
 
     weights = os.path.join(out_dir, "best.pt")
     with open(weights, "wb") as stream:
-        stream.write(b"w" * 1024)
+        # A zip header, as torch.save writes: the worker refuses an external runner's weights that are not a zip archive.
+        stream.write(b"w" * 1024 if mode == "non-zip-weights" else b"PK\x03\x04" + b"w" * 1020)
+        if mode == "huge-weights":
+            stream.truncate(2 * 1024 ** 3)  # a sparse file over the 1 GiB limit
     with open(os.path.join(out_dir, "metrics-series.json"), "w", encoding="utf-8") as stream:
         json.dump({"type": "metrics-series", "version": 1, "epochs": epochs, "final": {"map5095": 0.5}, "bestEpoch": 3}, stream)
     with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as stream:
