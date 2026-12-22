@@ -66,7 +66,11 @@ def _rfdetr_runner(**kwargs) -> ExternalRunner | None:
     prefix, base = Path(sys.prefix if kwargs.get("prefix") is None else kwargs["prefix"]).resolve(), Path(sys.base_prefix).resolve()
     read_paths = [prefix, *([base] if base != prefix else []), home.parent.parent]
     # No folder the sandbox opens for reading may be, or contain, this worker's own code, the run's temporary files or a home folder.
-    forbidden = [Path(tempfile.gettempdir()).resolve(), Path("/scratch"), Path.home().resolve()]
+    forbidden = [Path(tempfile.gettempdir()).resolve(), Path("/scratch")]
+    try:
+        forbidden.append(Path.home().resolve())
+    except (RuntimeError, OSError):
+        pass  # a service account with no profile has no home folder, so there is none to keep out of the read paths
     for variable in ("OCCIPLAB_RUN_DIR", "OCCIPLAB_MODEL_DIR"):
         if env_str(variable):
             forbidden.append(Path(env_str(variable)).resolve())
@@ -84,7 +88,10 @@ def _rfdetr_runner(**kwargs) -> ExternalRunner | None:
 RUNNERS: dict[str, Runner] = {
     "ultralytics": ModuleRunner("training_worker.train_yolo", legacy.WORKER_SCRIPT),
 }
-_rfdetr = _rfdetr_runner()
+try:
+    _rfdetr = _rfdetr_runner()
+except (RuntimeError, OSError):  # a failed check leaves RF-DETR unregistered; it must never stop the worker, or Ultralytics runs would go with it
+    _rfdetr = None
 if _rfdetr is not None:
     RUNNERS["rfdetr"] = _rfdetr
 
