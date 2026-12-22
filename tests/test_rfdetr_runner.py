@@ -216,6 +216,8 @@ def test_no_read_path_is_an_ancestor_of_the_worker_the_temp_root_or_home(tmp_pat
     # pytest's folders sit under the temp root on Linux, which the guard would refuse: point the temp root somewhere else
     monkeypatch.setattr(runners.tempfile, "gettempdir", lambda: str(tmp_path.parent / "no-such-temp-root"))
     monkeypatch.setattr(sys, "prefix", str(prefix))
+    # on CI the interpreter is not a venv and its base folder holds cvf_core, which the guard would refuse: the layout is its own base too
+    monkeypatch.setattr(sys, "base_prefix", str(prefix))
     runner_entry = runners._rfdetr_runner(prefix=str(prefix))
     assert runner_entry is not None and runner_entry.external and runner_entry.shared_memory
     import tempfile
@@ -252,6 +254,8 @@ def test_the_connector_mode_and_the_forbidden_folders_follow_only_the_occiplab_n
     # pytest's folders sit under the temp root on Linux, which the guard would refuse: point the temp root somewhere else
     monkeypatch.setattr(runners.tempfile, "gettempdir", lambda: str(tmp_path.parent / "no-such-temp-root"))
     monkeypatch.setattr(sys, "prefix", str(prefix))
+    # on CI the interpreter is not a venv and its base folder holds cvf_core, which the guard would refuse: the layout is its own base too
+    monkeypatch.setattr(sys, "base_prefix", str(prefix))
     monkeypatch.setenv(OLD_RUN_DIR, str(prefix))
     monkeypatch.setenv(OLD_MODEL_DIR, str(prefix))
     assert runners._rfdetr_runner(prefix=str(prefix)) is not None
