@@ -213,6 +213,8 @@ def test_no_read_path_is_an_ancestor_of_the_worker_the_temp_root_or_home(tmp_pat
 
     prefix, packages, home = _layout(tmp_path)
     monkeypatch.setattr(runners, "external_runner_home", lambda *a, **k: home.resolve())
+    # pytest's folders sit under the temp root on Linux, which the guard would refuse: point the temp root somewhere else
+    monkeypatch.setattr(runners.tempfile, "gettempdir", lambda: str(tmp_path.parent / "no-such-temp-root"))
     monkeypatch.setattr(sys, "prefix", str(prefix))
     runner_entry = runners._rfdetr_runner(prefix=str(prefix))
     assert runner_entry is not None and runner_entry.external and runner_entry.shared_memory
@@ -247,6 +249,8 @@ def test_the_connector_mode_and_the_forbidden_folders_follow_only_the_occiplab_n
 
     # a read folder that holds the run or the model folder is refused when the OCCIPLAB_ names say so, and the retired names are ignored
     monkeypatch.setattr(runners, "external_runner_home", lambda *a, **k: home.resolve())
+    # pytest's folders sit under the temp root on Linux, which the guard would refuse: point the temp root somewhere else
+    monkeypatch.setattr(runners.tempfile, "gettempdir", lambda: str(tmp_path.parent / "no-such-temp-root"))
     monkeypatch.setattr(sys, "prefix", str(prefix))
     monkeypatch.setenv(OLD_RUN_DIR, str(prefix))
     monkeypatch.setenv(OLD_MODEL_DIR, str(prefix))
