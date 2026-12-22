@@ -62,6 +62,10 @@ jobs:
       - name: Known vulnerabilities in the locked packages (the runner's lock and the bundle's)
         shell: bash
         run: |
+          # One accepted advisory (owner decision, #423): GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940, Pillow ImageMath integer
+          # divide or modulo crashes the process (medium; denial of service only). No fixed Pillow exists (13.0.0 is the latest),
+          # and nothing in this worker, core, the API, the media worker, rfdetr or ultralytics calls ImageMath. Remove this
+          # exception as soon as a fixed Pillow is released.
           pip install pip-audit
-          pip-audit --require-hashes --disable-pip -r runners/rfdetr/requirements.lock
-          pip-audit --require-hashes --disable-pip -r bundle.lock.txt
+          pip-audit --require-hashes --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9 -r runners/rfdetr/requirements.lock
+          pip-audit --require-hashes --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9 -r bundle.lock.txt
