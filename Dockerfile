@@ -48,6 +48,10 @@ RUN --mount=type=cache,target=/root/.cache/pip pip install -r /tmp/requirements_
 COPY requirements_worker.txt /tmp/requirements_worker.txt
 RUN --mount=type=cache,target=/root/.cache/pip pip install -r /tmp/requirements_worker.txt
 
+# The export runner's packages (onnx, and onnxruntime, the CPU build): hash-checked and wheels only, as the same versions the bundle's lock carries.
+COPY requirements_export.lock /tmp/requirements_export.lock
+RUN --mount=type=cache,target=/root/.cache/pip pip install --no-deps --require-hashes --only-binary=:all: -r /tmp/requirements_export.lock
+
 # The RF-DETR runner (an external runner, see docs/repositories/occiptera-cv-training-worker.md): its own libraries go into their own folder, installed
 # only from the hashed lock and only as wheels, so the worker's environment above is not changed. Its self-check imports rfdetr from that folder, and
 # `pip check` must still be clean for the worker's own environment.
@@ -59,6 +63,17 @@ RUN --mount=type=cache,target=/root/.cache/pip set -eu; \
     cp /tmp/runners/rfdetr/run_rfdetr.py "$R/rfdetr/"; \
     python -m compileall -q "$R"; \
     /opt/venv/bin/python -I "$R/rfdetr/run_rfdetr.py" --self-check; \
+    pip check
+
+# The model export runner (workspace #236): a self-contained script in its own folder beside rfdetr, with no site folder, because it uses the worker's
+# environment (torch, Ultralytics, onnx, onnxruntime). The self-check imports all of them and prints their versions; it fails the build if one is missing.
+RUN set -eu; \
+    R=/opt/venv/lib/python3.12/site-packages/cvf_runners; \
+    mkdir -p "$R/export"; \
+    cp /tmp/runners/export/run_export.py "$R/export/"; \
+    python -m compileall -q "$R/export"; \
+    /opt/venv/bin/python -I "$R/export/run_export.py" --self-check; \
+    /opt/venv/bin/python -I -c "import onnx, onnxruntime; assert 'CPUExecutionProvider' in onnxruntime.get_available_providers(); print(onnx.__version__, onnxruntime.get_available_providers())"; \
     pip check
 
 # Base weights and the plotting font are fetched now so training also works offline. The worker runs
@@ -84,6 +99,8 @@ ENV PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
     PYTHONPATH="/opt" \
     YOLO_CONFIG_DIR=/opt/ultralytics-config \
+    YOLO_AUTOINSTALL=False \
+    YOLO_OFFLINE=True \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
