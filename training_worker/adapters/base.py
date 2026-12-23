@@ -5,8 +5,13 @@ neutrally; an adapter maps those values onto one framework's own training argume
 the framework's results back. The worker holds no framework knowledge beyond its adapter.
 """
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
+
+
+class ExportUnsupported(ValueError):  # noqa: N818 - the name the design gives it
+    """The adapter's framework cannot export the family's weights to the requested format."""
 
 
 class TrainingAdapter(Protocol):
@@ -30,5 +35,13 @@ class TrainingAdapter(Protocol):
         """Predict a few frames with ``weights`` after training: the images go under ``out_dir``, the document is returned.
 
         Called once the run's result is already written, so whatever happens here the run is complete.
+        """
+        ...
+
+    def export_request(self, fmt: str, weights: Path, samples: Sequence[Path], image_size: int) -> dict:
+        """The export runner's request for ``fmt``: the contract's exporter id, the export arguments and the outputs to compare.
+
+        Pure: it reads no file. The framework code that carries it out lives in the export runner, keyed by the exporter id.
+        Raises :class:`ExportUnsupported` for a format this adapter does not export to.
         """
         ...

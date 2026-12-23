@@ -308,7 +308,8 @@ def _parse_runner_result(result_file: Path, out_dir: Path):
 def _start_sandboxed(ctx, runner, run_id: str, request_file, result_file, log_file, work_dir: Path, data_dir: Path, request: dict, output, boundary=None):
     """Start an external runner inside the sandbox; fail closed (2 of 2) unless the launcher reports it applied."""
     policy = sandbox.runner_policy(
-        data_dir, work_dir, request.get("base_weights"), getattr(runner, "read_paths", ()), getattr(runner, "shared_memory", False)
+        data_dir, work_dir, request.get("base_weights"), getattr(runner, "read_paths", ()), getattr(runner, "shared_memory", False),
+        getattr(runner, "devices", True),
     )
     env = runner.environment(child_env())
     for name in ("TMPDIR", "TMP", "TEMP"):

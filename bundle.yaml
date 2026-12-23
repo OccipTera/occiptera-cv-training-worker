@@ -18,3 +18,5 @@ runnerEnvironments:
 extraFiles:
   - {from: runners/__init__.py, to: site-packages/cvf_runners/}
   - {from: runners/rfdetr/run_rfdetr.py, to: site-packages/cvf_runners/rfdetr/}
+  # The export runner (workspace #236): a script only; it uses the base layer's torch and the role layer's Ultralytics, onnx and onnxruntime (bundle.lock.txt).
+  - {from: runners/export/run_export.py, to: site-packages/cvf_runners/export/}

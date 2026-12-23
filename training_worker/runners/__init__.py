@@ -16,9 +16,11 @@ from pathlib import Path
 from cvf_core.domain.training_contract import TrainingContract
 from cvf_core.worker.envconfig import env_str
 from training_worker import training_service as legacy
-from training_worker.runners.base import ExternalRunner, ModuleRunner, Runner
+from training_worker.runners.base import EXTERNAL_ENV_PREFIXES, ExternalRunner, ModuleRunner, Runner
 
-__all__ = ["ExternalRunner", "FamilyPlan", "ModuleRunner", "RUNNERS", "Runner", "UnsupportedFamilyError", "resolve_family", "runner_for"]
+EXPORT_RUNNER_ID = "export"
+
+__all__ = ["EXPORT_RUNNER_ID", "ExternalRunner", "FamilyPlan", "ModuleRunner", "RUNNERS", "Runner", "UnsupportedFamilyError", "resolve_family", "runner_for"]
 
 def _within(path: Path, folder: Path) -> bool:
     return path == folder or folder in path.parents
@@ -35,13 +37,16 @@ def _package_dir(name: str) -> Path | None:
     return Path(places[0]).resolve() if places else None
 
 
-def external_runner_home(runner_id: str, *, prefix: str | None = None, connector: bool | None = None, locate=_package_dir) -> Path | None:
+def external_runner_home(
+    runner_id: str, *, prefix: str | None = None, connector: bool | None = None, locate=_package_dir, with_site: bool = True
+) -> Path | None:
     """The folder of an external runner's own files (``cvf_runners/<id>``), or None when it must not be registered.
 
     The runner ships inside the image or the bundle's role layer, in its own ``site`` folder beside its script. It is registered only
     when that folder is where the build put it: the package ``cvf_runners`` is in a ``site-packages`` folder that belongs to this
     installation (under ``sys.prefix``, or on a connector the folder that also holds the worker's own libraries), and the script
-    and the ``site`` folder exist. A ``cvf_runners`` found anywhere else (a ``PYTHONPATH`` entry, a working folder) is never used.
+    and the ``site`` folder exist (``with_site=False`` for a runner that uses the worker's own environment and has no ``site`` folder).
+    A ``cvf_runners`` found anywhere else (a ``PYTHONPATH`` entry, a working folder) is never used.
     """
     prefix = sys.prefix if prefix is None else prefix
     connector = bool(env_str("OCCIPLAB_RUN_DIR")) if connector is None else connector
@@ -50,7 +55,9 @@ def external_runner_home(runner_id: str, *, prefix: str | None = None, connector
         return None
     home = package / runner_id
     site_packages = package.parent
-    if site_packages.name != "site-packages" or not (home / f"run_{runner_id}.py").is_file() or not (home / "site").is_dir():
+    if site_packages.name != "site-packages" or not (home / f"run_{runner_id}.py").is_file():
+        return None
+    if with_site and not (home / "site").is_dir():
         return None
     if not _within(site_packages, Path(prefix).resolve()):
         library = locate("pydantic")  # a package of the worker's own lock: the same folder means the same installation
@@ -59,13 +66,8 @@ def external_runner_home(runner_id: str, *, prefix: str | None = None, connector
     return home
 
 
-def _rfdetr_runner(**kwargs) -> ExternalRunner | None:
-    home = external_runner_home("rfdetr", **kwargs)
-    if home is None:
-        return None
-    prefix, base = Path(sys.prefix if kwargs.get("prefix") is None else kwargs["prefix"]).resolve(), Path(sys.base_prefix).resolve()
-    read_paths = [prefix, *([base] if base != prefix else []), home.parent.parent]
-    # No folder the sandbox opens for reading may be, or contain, this worker's own code, the run's temporary files or a home folder.
+def _forbidden_read_paths() -> list[Path]:
+    """What no folder a sandbox opens for reading may be, or contain: the run's temporary files, a home folder, this worker's own code."""
     forbidden = [Path(tempfile.gettempdir()).resolve(), Path("/scratch")]
     try:
         forbidden.append(Path.home().resolve())
@@ -78,10 +80,47 @@ def _rfdetr_runner(**kwargs) -> ExternalRunner | None:
         package = _package_dir(name)
         if package is not None:
             forbidden.append(package)
-    for read in read_paths:
-        if any(_within(blocked, read) for blocked in forbidden):
-            return None
+    return forbidden
+
+
+def _reads_allowed(read_paths: list[Path]) -> bool:
+    forbidden = _forbidden_read_paths()
+    return not any(_within(blocked, read) for read in read_paths for blocked in forbidden)
+
+
+def _interpreter_folders(prefix: str | None) -> list[Path]:
+    prefix_path, base = Path(sys.prefix if prefix is None else prefix).resolve(), Path(sys.base_prefix).resolve()
+    return [prefix_path, *([base] if base != prefix_path else [])]
+
+
+def _rfdetr_runner(**kwargs) -> ExternalRunner | None:
+    home = external_runner_home("rfdetr", **kwargs)
+    if home is None:
+        return None
+    read_paths = [*_interpreter_folders(kwargs.get("prefix")), home.parent.parent]
+    # No folder the sandbox opens for reading may be, or contain, this worker's own code, the run's temporary files or a home folder.
+    if not _reads_allowed(read_paths):
+        return None
     return ExternalRunner([sys.executable, "-I", str(home / "run_rfdetr.py")], read_paths=[str(path) for path in read_paths], shared_memory=True)
+
+
+def _export_runner(**kwargs) -> ExternalRunner | None:
+    """The model export runner (``cvf_runners/export/run_export.py``): self-contained, so it reads only the interpreter's folders.
+
+    It has no ``site`` folder of its own and imports neither ``training_worker`` nor ``cvf_core``. Beside the run's data folder
+    (granted by the sandbox policy) its only read paths are ``sys.prefix`` and ``sys.base_prefix``.
+    """
+    home = external_runner_home("export", with_site=False, **kwargs)
+    if home is None:
+        return None
+    read_paths = _interpreter_folders(kwargs.get("prefix"))
+    if not _reads_allowed(read_paths):
+        return None
+    # It has no use for the folder of downloaded weights, so that variable is not passed either.
+    return ExternalRunner(
+        [sys.executable, "-I", str(home / "run_export.py")], read_paths=[str(path) for path in read_paths], drop_env=("OCCIPLAB_MODEL_DIR",),
+        devices=False, drop_env_prefixes=EXTERNAL_ENV_PREFIXES,
+    )
 
 
 # The registry: one entry per runner id the contract may name. A new external runner is one entry here.
@@ -94,6 +133,13 @@ except (RuntimeError, OSError):  # a failed check leaves RF-DETR unregistered; i
     _rfdetr = None
 if _rfdetr is not None:
     RUNNERS["rfdetr"] = _rfdetr
+# The export runner is not a family's training runner: no contract family names it, and only the export handler asks for it.
+try:
+    _export = _export_runner()
+except (RuntimeError, OSError):  # unregistered means exports fail closed; it must never stop the worker
+    _export = None
+if _export is not None:
+    RUNNERS[EXPORT_RUNNER_ID] = _export
 
 
 class UnsupportedFamilyError(ValueError):
