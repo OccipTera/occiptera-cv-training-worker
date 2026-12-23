@@ -99,8 +99,6 @@ ENV PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
     PYTHONPATH="/opt" \
     YOLO_CONFIG_DIR=/opt/ultralytics-config \
-    YOLO_AUTOINSTALL=False \
-    YOLO_OFFLINE=True \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 

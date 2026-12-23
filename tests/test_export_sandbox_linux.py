@@ -133,10 +133,15 @@ def rig(worker_env, monkeypatch, tmp_path):
     code.mkdir()
     shutil.copy2(SCRIPT, code / SCRIPT.name)
     prefix, base = Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()
-    monkeypatch.setitem(
-        runners.RUNNERS, "export",
-        ExternalRunner([sys.executable, "-I", str(code / SCRIPT.name)], read_paths=[prefix, *([base] if base != prefix else []), code], drop_env=("OCCIPLAB_MODEL_DIR",)),
-    )
+    if runners.RUNNERS.get("export") is None:
+        # Outside the image there is no installed cvf_runners folder: fall back to the repository's script, with its folder readable too.
+        monkeypatch.setitem(
+            runners.RUNNERS, "export",
+            ExternalRunner(
+                [sys.executable, "-I", str(code / SCRIPT.name)], read_paths=[prefix, *([base] if base != prefix else []), code],
+                drop_env=("OCCIPLAB_MODEL_DIR",), devices=False, drop_env_prefixes=("CUDA_", "NVIDIA_"),
+            ),
+        )
     monkeypatch.setattr(export_handler, "POLL_SECONDS", 0.2)
     blob, container = worker_env.blob_client, worker_env.settings.blob.training_container
 

@@ -213,6 +213,7 @@ def runner_policy(
     base_weights: str | None = None,
     read_paths: Sequence[str | Path] = (),
     shared_memory: bool = False,
+    devices: bool = True,
 ) -> SandboxPolicy:
     """The Linux allow-list of decision 7 for one run: its data (read), its output folders (read, write), system libraries.
 
@@ -228,7 +229,7 @@ def runner_policy(
         read_exec=(*SYSTEM_READ_EXEC, sys.base_prefix, *(str(path) for path in read_paths)),
         read=tuple(read),
         read_write=tuple(str(runner_dir / name) for name in RUNNER_WRITABLE) + SYSTEM_READ_WRITE + ((SHM_DIR,) if shared_memory else ()),
-        devices=tuple(sorted(glob.glob("/dev/nvidia*"))),
+        devices=tuple(sorted(glob.glob("/dev/nvidia*"))) if devices else (),
     )
 
 

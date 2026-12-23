@@ -93,7 +93,9 @@ def test_a_real_export_is_uploaded_with_its_parity(worker_env, monkeypatch, tmp_
     assert result["file"] == f"exports/{EXPORT_ID}.onnx" and result["size"] == len(stored) and result["sha256"] == hashlib.sha256(stored).hexdigest()
     assert result["format"] == "onnx" and result["imageSize"] == 640 and result["opset"] >= 11
     assert result["parity"]["passed"] is True and result["parity"]["source"] == "stored" and result["parity"]["images"] == 3
-    assert 0 <= result["parity"]["maxAbsDiff"] < 1.0 and result["parity"]["rtol"] == 0.001 and result["parity"]["atol"] == 0.001
+    # Measured on yolo26n: detect 0.005 to 0.007, segment 0.02 to 0.034. The outputs hold pixel coordinates (up to 640), so the AC's 0.001 is out
+    # of reach for the largest difference; what counts is the element-wise rule 0.001 + 0.001 * |torch| that the runner applied.
+    assert 0 <= result["parity"]["maxAbsDiff"] < 0.1 and result["parity"]["rtol"] == 0.001 and result["parity"]["atol"] == 0.001
     assert set(result["frameworkVersions"]) == {"ultralytics", "torch", "onnx", "onnxruntime"}
     out = tmp_path / "uploaded.onnx"
     out.write_bytes(stored)

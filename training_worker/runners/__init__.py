@@ -16,7 +16,7 @@ from pathlib import Path
 from cvf_core.domain.training_contract import TrainingContract
 from cvf_core.worker.envconfig import env_str
 from training_worker import training_service as legacy
-from training_worker.runners.base import ExternalRunner, ModuleRunner, Runner
+from training_worker.runners.base import EXTERNAL_ENV_PREFIXES, ExternalRunner, ModuleRunner, Runner
 
 EXPORT_RUNNER_ID = "export"
 
@@ -118,7 +118,8 @@ def _export_runner(**kwargs) -> ExternalRunner | None:
         return None
     # It has no use for the folder of downloaded weights, so that variable is not passed either.
     return ExternalRunner(
-        [sys.executable, "-I", str(home / "run_export.py")], read_paths=[str(path) for path in read_paths], drop_env=("OCCIPLAB_MODEL_DIR",)
+        [sys.executable, "-I", str(home / "run_export.py")], read_paths=[str(path) for path in read_paths], drop_env=("OCCIPLAB_MODEL_DIR",),
+        devices=False, drop_env_prefixes=EXTERNAL_ENV_PREFIXES,
     )
 
 

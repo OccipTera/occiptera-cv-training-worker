@@ -75,7 +75,8 @@ class ExternalRunner:
     external = True
 
     def __init__(
-        self, argv: list[str], read_paths: Sequence[str | Path] = (), shared_memory: bool = False, drop_env: Sequence[str] = ()
+        self, argv: list[str], read_paths: Sequence[str | Path] = (), shared_memory: bool = False, drop_env: Sequence[str] = (),
+        devices: bool = True, drop_env_prefixes: Sequence[str] = (),
     ) -> None:
         if not argv or any(not isinstance(part, str) or not part for part in argv):
             raise ValueError("an external runner needs a command")
@@ -86,6 +87,9 @@ class ExternalRunner:
         self.shared_memory = shared_memory
         # Names (upper case) that stay out of the environment even though the allow-list has them: what this runner has no use for.
         self.drop_env = frozenset(name.upper() for name in drop_env)
+        self.drop_env_prefixes = tuple(prefix.upper() for prefix in drop_env_prefixes)
+        # Whether the sandbox opens the GPU device files to this runner.
+        self.devices = devices
 
     def command(self, request_file: Path, result_file: Path, events_file: Path) -> list[str]:
         return [*self.argv, str(request_file), str(result_file), str(events_file)]
@@ -94,4 +98,5 @@ class ExternalRunner:
         return {
             name: value for name, value in base_env.items()
             if (name.upper() in EXTERNAL_ENV_NAMES or name.upper().startswith(EXTERNAL_ENV_PREFIXES)) and name.upper() not in self.drop_env
+            and not name.upper().startswith(self.drop_env_prefixes)
         }

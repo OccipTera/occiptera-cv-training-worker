@@ -156,7 +156,7 @@ def run_export(ctx: RunContext) -> dict:
                 process = _start_sandboxed(ctx, runner, label, request_file, result_file, events_file, work_dir, data_dir, {}, runner_output, boundary)
             except NonRetryable as exc:  # the training texts say to move the run to the cloud, which an export never does
                 raise NonRetryable(refused) from exc
-            _wait(ctx, process, work_dir, events_file, label)
+            _wait(ctx, process, work_dir, events_file, label, scratch_dir / "runner-output.log")
         finally:
             if process is not None:
                 process.stop()  # always the whole group, also when the leader exited on its own
@@ -329,6 +329,16 @@ def _folder_bytes(path: Path) -> int:
     return total
 
 
+def _used_bytes(work_dir: Path, log_file: Path | None) -> int:
+    """Everything the runner can fill: its whole runner folder (output, temp, home) and what it prints."""
+    total = _folder_bytes(work_dir)
+    try:
+        total += os.lstat(log_file).st_size if log_file is not None else 0
+    except OSError:
+        pass
+    return total
+
+
 def _stage_from_events(events_file: Path) -> tuple[str, float] | None:
     """The runner's latest progress line, only when its message is one of the two stages this worker reports."""
     try:
@@ -344,7 +354,7 @@ def _stage_from_events(events_file: Path) -> tuple[str, float] | None:
     return latest
 
 
-def _wait(ctx: RunContext, process, work_dir: Path, events_file: Path, label: str) -> None:
+def _wait(ctx: RunContext, process, work_dir: Path, events_file: Path, label: str, log_file: Path | None = None) -> None:
     """Poll the runner until it ends. Cancel, the deadline and a ``model-out`` over its size cap each stop the whole group."""
     deadline = time.monotonic() + EXPORT_DEADLINE_SECONDS
     reported = None
@@ -356,7 +366,7 @@ def _wait(ctx: RunContext, process, work_dir: Path, events_file: Path, label: st
             process.stop()
             print(f"[export {label}] the runner exceeded {EXPORT_DEADLINE_SECONDS} seconds and was stopped", flush=True)
             raise NonRetryable(EXPORT_FAILED)
-        if _folder_bytes(work_dir / "model-out") > MAX_MODEL_OUT_BYTES:
+        if _used_bytes(work_dir, log_file) > MAX_MODEL_OUT_BYTES:
             process.stop()
             print(f"[export {label}] the runner's output grew past its limit and it was stopped", flush=True)
             raise NonRetryable(EXPORT_FAILED)

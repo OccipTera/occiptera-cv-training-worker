@@ -613,7 +613,7 @@ def test_the_export_runner_is_registered_in_a_layout_like_the_images_with_the_in
     assert entry.command(Path("a"), Path("b"), Path("c"))[-3:] == ["a", "b", "c"]
     # the folder of downloaded weights is not passed on, though the allow-list has it for the training runners
     assert entry.environment({"OCCIPLAB_MODEL_DIR": "/opt", "PATH": "/bin", "AZURE_X": "1", "IDENTITY_ENDPOINT": "http://x", "CUDA_VISIBLE_DEVICES": ""}) == {
-        "PATH": "/bin", "CUDA_VISIBLE_DEVICES": "",
+        "PATH": "/bin",
     }
 
 
@@ -641,3 +641,54 @@ def test_the_export_runner_is_not_a_family_runner_and_the_training_runners_are_u
     contract = load_training_contract()
     assert "export" not in {family.runner for family in contract.families}
     assert runners.RUNNERS["ultralytics"].external is False
+
+
+def test_a_runner_that_fills_its_temp_folder_or_log_is_also_stopped(env, monkeypatch, tmp_path):
+    work = tmp_path / "work"
+    (work / "tmp").mkdir(parents=True)
+    (work / "tmp" / "big").write_bytes(b"x" * 2048)
+    log = tmp_path / "log"
+    log.write_bytes(b"y" * 100)
+    assert export_handler._used_bytes(work, log) >= 2148
+    monkeypatch.setattr(export_handler, "MAX_MODEL_OUT_BYTES", 1024)
+
+    class Alive:
+        def poll(self):
+            return None
+
+        def stop(self):
+            self.stopped = True
+
+    process = Alive()
+    with pytest.raises(NonRetryable):
+        export_handler._wait(env.context(), process, work, work / "events.jsonl", "mx", log)
+    assert process.stopped
+
+
+def test_the_export_runner_has_no_gpu_device_and_no_cuda_environment(monkeypatch, tmp_path):
+    prefix, packages, home = _layout(tmp_path)
+    monkeypatch.setattr(runners, "external_runner_home", lambda *a, **k: home.resolve())
+    monkeypatch.setattr(runners.tempfile, "gettempdir", lambda: str(tmp_path.parent / "no-such-temp-root"))
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(sys, "base_prefix", str(prefix))
+    entry = runners._export_runner(prefix=str(prefix))
+    assert entry.devices is False
+    assert entry.environment({"PATH": "/bin", "CUDA_VISIBLE_DEVICES": "0", "NVIDIA_VISIBLE_DEVICES": "all"}) == {"PATH": "/bin"}
+    assert sandbox.runner_policy(tmp_path, tmp_path, None, (), False, False).devices == ()
+
+
+def test_a_cloud_linux_worker_with_a_run_folder_set_still_refuses_machine_weights(env, monkeypatch):
+    # a connector setting leaking into a cloud container must not open the machine path without the weights origin being honest
+    monkeypatch.delenv("OCCIPLAB_RUN_DIR", raising=False)
+    with pytest.raises(NonRetryable):
+        env.run(weights_origin="machine")
+    assert env.downloads == []
+
+
+def test_a_result_that_passed_with_a_difference_above_the_bound_is_rejected(env):
+    # the stub reports passed true with 1e9; the bound is atol + rtol * 2 * image size = 1.281 at 640
+    with pytest.raises(NonRetryable) as refused:
+        env.run("huge-diff")
+    assert refused.value.safe_message == PARITY_FAILED
+    assert export_handler.ATOL + export_handler.RTOL * 2 * 640 == pytest.approx(1.281)
+    assert env.stored() is None

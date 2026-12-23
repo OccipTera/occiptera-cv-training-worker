@@ -69,4 +69,4 @@ jobs:
           pip install pip-audit
           pip-audit --require-hashes --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9 -r runners/rfdetr/requirements.lock
           pip-audit --require-hashes --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9 -r bundle.lock.txt
-          pip-audit --require-hashes --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9 -r requirements_export.lock
+          pip-audit --require-hashes --disable-pip -r requirements_export.lock
