@@ -24,6 +24,8 @@ class UltralyticsSegmentAdapter(UltralyticsDetectAdapter):
     """Maps the neutral parameters of the ``ultralytics.segment`` family onto YOLO training arguments."""
 
     family = "ultralytics.segment"
+    export_task = "segment"
+    export_outputs = ("output0", "output1")  # the predictions and the mask prototypes
     # The detection tables widened with the segmentation's own: the mask loss and the ``(M)`` metrics.
     _train_losses = {**UltralyticsDetectAdapter._train_losses, "seg_loss": "trainSegLoss"}
     _validation_metrics = {

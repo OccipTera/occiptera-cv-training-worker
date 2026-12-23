@@ -6,13 +6,14 @@ means the default family, Ultralytics detection.
 
 from collections.abc import Callable
 
-from training_worker.adapters.base import TrainingAdapter
+from training_worker.adapters.base import ExportUnsupported, TrainingAdapter
 from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
 from training_worker.adapters.ultralytics_segment import UltralyticsSegmentAdapter
 
 __all__ = [
     "ADAPTERS",
     "DEFAULT_FAMILY",
+    "ExportUnsupported",
     "TrainingAdapter",
     "UltralyticsDetectAdapter",
     "UltralyticsSegmentAdapter",

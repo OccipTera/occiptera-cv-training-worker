@@ -13,10 +13,12 @@ DEFAULT_QUEUES = "jobs-training"
 
 def load_handlers() -> dict:
     # No output here: the bundle build reads the handled workloads from what this function's module prints.
+    from training_worker.handlers.export import run_export
     from training_worker.handlers.training import run_training
 
     return {
         JobKind.TRAINING_RUN: run_training,
+        JobKind.MODEL_EXPORT: run_export,
     }
 
 

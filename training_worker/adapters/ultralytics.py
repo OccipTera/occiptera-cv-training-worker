@@ -9,10 +9,12 @@ parameter out keeps Ultralytics' own behaviour.
 """
 
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from cvf_core.domain.training_results import confusion_matrix_document, sample_predictions_document
 from training_worker import predictions
+from training_worker.adapters.base import ExportUnsupported
 
 # The augmentation levels as Ultralytics hyperparameters. 'standard' is Ultralytics' own default,
 # so it maps to nothing; 'off' turns every augmentation argument off.
@@ -45,6 +47,26 @@ class UltralyticsDetectAdapter:
     # The metric mapping is an overridable hook: the segment adapter widens both tables with its mask keys.
     _train_losses = _TRAIN_LOSSES
     _validation_metrics = _VALIDATION_METRICS
+    # What the export runner compares: the model's task and the names of the ONNX outputs to check against PyTorch.
+    export_task = "detect"
+    export_outputs = ("output0",)
+
+    def export_request(self, fmt: str, weights: Path, samples: Sequence[Path], image_size: int) -> dict:
+        """The export runner's request: Ultralytics' ONNX export, FP32 at a fixed size, raw outputs (``nms=None``: no NMS in the file, no simplify), on the CPU."""
+        if fmt != "onnx":
+            raise ExportUnsupported(f"{self.family} cannot be exported to {fmt!r}")
+        if isinstance(image_size, bool) or not isinstance(image_size, int) or not 32 <= image_size <= 2048:
+            raise ValueError("the image size must be a whole number from 32 to 2048")
+        return {
+            "exporter": "ultralytics",
+            "format": fmt,
+            "task": self.export_task,
+            "weights": str(weights),
+            "samples": [str(path) for path in samples],
+            "image_size": image_size,
+            "arguments": {"imgsz": image_size, "dynamic": False, "half": False, "simplify": False, "nms": None, "device": "cpu"},
+            "outputs": list(self.export_outputs),
+        }
 
     def framework_args(self, parameters: dict) -> dict:
         args: dict = {}

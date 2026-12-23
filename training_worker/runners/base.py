@@ -74,7 +74,9 @@ class ExternalRunner:
 
     external = True
 
-    def __init__(self, argv: list[str], read_paths: Sequence[str | Path] = (), shared_memory: bool = False) -> None:
+    def __init__(
+        self, argv: list[str], read_paths: Sequence[str | Path] = (), shared_memory: bool = False, drop_env: Sequence[str] = ()
+    ) -> None:
         if not argv or any(not isinstance(part, str) or not part for part in argv):
             raise ValueError("an external runner needs a command")
         self.argv = list(argv)
@@ -82,6 +84,8 @@ class ExternalRunner:
         self.read_paths = tuple(str(path) for path in read_paths)
         # Read-write on /dev/shm only for a runner that needs it (data-loader workers); the worker empties it after every run.
         self.shared_memory = shared_memory
+        # Names (upper case) that stay out of the environment even though the allow-list has them: what this runner has no use for.
+        self.drop_env = frozenset(name.upper() for name in drop_env)
 
     def command(self, request_file: Path, result_file: Path, events_file: Path) -> list[str]:
         return [*self.argv, str(request_file), str(result_file), str(events_file)]
@@ -89,5 +93,5 @@ class ExternalRunner:
     def environment(self, base_env: Mapping[str, str]) -> dict[str, str]:
         return {
             name: value for name, value in base_env.items()
-            if name.upper() in EXTERNAL_ENV_NAMES or name.upper().startswith(EXTERNAL_ENV_PREFIXES)
+            if (name.upper() in EXTERNAL_ENV_NAMES or name.upper().startswith(EXTERNAL_ENV_PREFIXES)) and name.upper() not in self.drop_env
         }
