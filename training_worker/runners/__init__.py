@@ -20,7 +20,7 @@ from training_worker.runners.base import EXTERNAL_ENV_PREFIXES, ExternalRunner, 
 
 EXPORT_RUNNER_ID = "export"
 
-__all__ = ["EXPORT_RUNNER_ID", "ExternalRunner", "FamilyPlan", "ModuleRunner", "RUNNERS", "Runner", "UnsupportedFamilyError", "resolve_family", "runner_for"]
+__all__ = ["EXPORT_RUNNER_ID", "EXTERNAL_RUNNER_IDS", "ExternalRunner", "FamilyPlan", "ModuleRunner", "RUNNERS", "Runner", "UnsupportedFamilyError", "resolve_family", "runner_for"]
 
 def _within(path: Path, folder: Path) -> bool:
     return path == folder or folder in path.parents
@@ -93,15 +93,26 @@ def _interpreter_folders(prefix: str | None) -> list[Path]:
     return [prefix_path, *([base] if base != prefix_path else [])]
 
 
-def _rfdetr_runner(**kwargs) -> ExternalRunner | None:
-    home = external_runner_home("rfdetr", **kwargs)
+# The external training runners this worker may register: the ids are fixed here in code, never taken from a contract or a request.
+EXTERNAL_RUNNER_IDS = frozenset({"rfdetr", "timm"})
+
+
+def _external_runner(runner_id: str, **kwargs) -> ExternalRunner | None:
+    """The runner of ``cvf_runners/<runner_id>``, or None when its folder is not where the build put it (see ``external_runner_home``)."""
+    if runner_id not in EXTERNAL_RUNNER_IDS or not runner_id.isidentifier():
+        raise ValueError(f"'{runner_id}' is not an external runner this worker knows")
+    home = external_runner_home(runner_id, **kwargs)
     if home is None:
         return None
     read_paths = [*_interpreter_folders(kwargs.get("prefix")), home.parent.parent]
     # No folder the sandbox opens for reading may be, or contain, this worker's own code, the run's temporary files or a home folder.
     if not _reads_allowed(read_paths):
         return None
-    return ExternalRunner([sys.executable, "-I", str(home / "run_rfdetr.py")], read_paths=[str(path) for path in read_paths], shared_memory=True)
+    return ExternalRunner([sys.executable, "-I", str(home / f"run_{runner_id}.py")], read_paths=[str(path) for path in read_paths], shared_memory=True)
+
+
+def _rfdetr_runner(**kwargs) -> ExternalRunner | None:
+    return _external_runner("rfdetr", **kwargs)
 
 
 def _export_runner(**kwargs) -> ExternalRunner | None:
@@ -133,12 +144,13 @@ def _export_runner(**kwargs) -> ExternalRunner | None:
 RUNNERS: dict[str, Runner] = {
     "ultralytics": ModuleRunner("training_worker.train_yolo", legacy.WORKER_SCRIPT),
 }
-try:
-    _rfdetr = _rfdetr_runner()
-except (RuntimeError, OSError):  # a failed check leaves RF-DETR unregistered; it must never stop the worker, or Ultralytics runs would go with it
-    _rfdetr = None
-if _rfdetr is not None:
-    RUNNERS["rfdetr"] = _rfdetr
+for _runner_id in sorted(EXTERNAL_RUNNER_IDS):
+    try:
+        _external = _external_runner(_runner_id)
+    except (RuntimeError, OSError):  # a failed check leaves that runner unregistered; it must never stop the worker, or Ultralytics runs would go with it
+        _external = None
+    if _external is not None:
+        RUNNERS[_runner_id] = _external
 # The export runner is not a family's training runner: no contract family names it, and only the export handler asks for it.
 try:
     _export = _export_runner()
