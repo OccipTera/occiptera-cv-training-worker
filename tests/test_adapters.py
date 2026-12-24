@@ -5,6 +5,7 @@ every adapter in ``ADAPTERS``; #169 extends that list and the shared tests follo
 """
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,10 +16,11 @@ from cvf_core.domain.training_results import parse_result_document
 from training_worker.adapters import adapter_for
 from training_worker.adapters.base import TrainingAdapter
 from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
+from training_worker.adapters.ultralytics_obb import UltralyticsObbAdapter
 from training_worker.adapters.ultralytics_segment import UltralyticsSegmentAdapter
 
 # Every adapter the worker ships; the shared tests below run against each one.
-ADAPTERS: list[TrainingAdapter] = [UltralyticsDetectAdapter(), UltralyticsSegmentAdapter()]
+ADAPTERS: list[TrainingAdapter] = [UltralyticsDetectAdapter(), UltralyticsSegmentAdapter(), UltralyticsObbAdapter()]
 
 
 def _valid_value(parameter) -> object:
@@ -87,6 +89,7 @@ def test_adapter_for_resolves_the_family():
     assert isinstance(adapter_for(None), UltralyticsDetectAdapter)
     assert isinstance(adapter_for("ultralytics.detect"), UltralyticsDetectAdapter)
     assert isinstance(adapter_for("ultralytics.segment"), UltralyticsSegmentAdapter)
+    assert isinstance(adapter_for("ultralytics.obb"), UltralyticsObbAdapter)
     with pytest.raises(ValueError, match="unknown training family 'nope'"):
         adapter_for("nope")
 
@@ -196,6 +199,7 @@ class _Matrix:
 def _trainer(matrix=None, family="ultralytics.detect"):
     """A fake trainer; ``family`` adds the losses and metrics that family's models report (segment adds the mask ones)."""
     segment = family == "ultralytics.segment"
+    obb = family == "ultralytics.obb"
     metrics = {
         "metrics/precision(B)": 0.8, "metrics/recall(B)": 0.7, "metrics/mAP50(B)": 0.75,
         "metrics/mAP50-95(B)": 0.5, "val/box_loss": 0.4, "val/cls_loss": 0.5, "val/dfl_loss": 0.6,
@@ -205,9 +209,12 @@ def _trainer(matrix=None, family="ultralytics.detect"):
             "metrics/precision(M)": 0.85, "metrics/recall(M)": 0.75, "metrics/mAP50(M)": 0.8,
             "metrics/mAP50-95(M)": 0.55, "val/seg_loss": 0.45,
         })
+    if obb:
+        metrics["val/angle_loss"] = 0.35
+    extra_loss = ["seg_loss"] if segment else ["angle_loss"] if obb else []
     return SimpleNamespace(
-        tloss=[0.1, 0.2, 0.3] + ([0.4] if segment else []),
-        loss_names=["box_loss", "cls_loss", "dfl_loss"] + (["seg_loss"] if segment else []),
+        tloss=[0.1, 0.2, 0.3] + ([0.4] if extra_loss else []),
+        loss_names=["box_loss", "cls_loss", "dfl_loss"] + extra_loss,
         metrics=metrics,
         validator=SimpleNamespace(confusion_matrix=None if matrix is None else SimpleNamespace(matrix=matrix)),
     )
@@ -238,6 +245,33 @@ def test_epoch_metrics_map_the_segment_names():
         "precision": 0.8, "recall": 0.7, "map50": 0.75, "map5095": 0.5,
         "maskPrecision": 0.85, "maskRecall": 0.75, "maskMap50": 0.8, "maskMap5095": 0.55,
     }
+
+
+def test_epoch_metrics_map_the_obb_names():
+    """The oriented-box adapter adds the angle losses beside the detection ones."""
+    values = UltralyticsObbAdapter().epoch_metrics(_trainer(family="ultralytics.obb"))
+    assert values == {
+        "trainBoxLoss": 0.1, "trainClsLoss": 0.2, "trainAngleLoss": 0.4,
+        "valBoxLoss": 0.4, "valClsLoss": 0.5, "valAngleLoss": 0.35,
+        "precision": 0.8, "recall": 0.7, "map50": 0.75, "map5095": 0.5,
+    }
+
+
+def test_a_metric_of_another_family_is_dropped():
+    """An angle metric in a detect run and a mask loss in an oriented-box run are not mapped."""
+    obb_trainer = _trainer(family="ultralytics.obb")
+    assert "trainAngleLoss" not in UltralyticsDetectAdapter().epoch_metrics(obb_trainer)
+    assert "valAngleLoss" not in UltralyticsDetectAdapter().epoch_metrics(obb_trainer)
+    segment_trainer = _trainer(family="ultralytics.segment")
+    obb_values = UltralyticsObbAdapter().epoch_metrics(segment_trainer)
+    assert not {"trainSegLoss", "valSegLoss", "maskMap50"} & set(obb_values)
+
+
+def test_an_obb_model_is_not_exported_yet():
+    from training_worker.adapters.base import ExportUnsupported
+
+    with pytest.raises(ExportUnsupported):
+        UltralyticsObbAdapter().export_request("onnx", Path("best.pt"), [], 640)
 
 
 def test_epoch_metrics_read_losses_kept_as_a_name_to_value_map():

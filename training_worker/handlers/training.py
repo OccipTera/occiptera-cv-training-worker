@@ -292,7 +292,7 @@ RUNNER_NOT_STOPPED = "The training run could not be stopped cleanly and was fail
 SANDBOX_APPLIED_SECONDS = sandbox.APPLIED_SECONDS
 UNSUPPORTED_FAMILY = "This worker cannot train that model family. Update the training component, or choose another model."
 # The views whose builder reads the frame size (the version's manifest.json): a run cannot read that file everywhere.
-FRAME_SIZE_LAYOUTS = ("yolo-polygons", "coco-boxes")
+FRAME_SIZE_LAYOUTS = ("yolo-polygons", "yolo-obb", "coco-boxes")
 
 
 def _event_metric_ids(contract, family_id: str) -> tuple[str, ...]:
@@ -561,8 +561,8 @@ def stage_training_view(request: dict, scratch_dir: Path, ctx: RunContext, layou
         raise NonRetryable(VIEW_NOT_BUILT) from exc
     if summary.label_files == 0:
         raise NonRetryable(NO_OUTLINES if summary.left_out else NO_LABELS)
-    if layout == "yolo-polygons":
-        for line, numbers in outline_summary_lines(summary):
+    if layout in ("yolo-polygons", "yolo-obb"):
+        for line, numbers in outline_summary_lines(summary, layout):
             ctx.emit({"scope": "training", "type": "log", "level": "info", "event": "training.prepared", "message": line, "data": numbers})
     ctx.report("preparing", 5.0)
     return StagedView(data_dir, summary, version_dir)
@@ -576,14 +576,28 @@ _LEFT_OUT_REASONS = {
 }
 
 
-def outline_summary_lines(summary) -> list[tuple[str, dict[str, int]]]:
+def outline_summary_lines(summary, layout: str = "yolo-polygons") -> list[tuple[str, dict[str, int]]]:
     """The log lines about the outlines made from masks: how many and how well they match, the mask part counts, what was left out.
+
+    For ``yolo-obb`` the first line is about the rotated boxes: how many, and how much of its box an object fills.
 
     Each line comes with its numbers: the API shows none of the text and writes the sentence itself from them.
     """
     lines: list[tuple[str, dict[str, int]]] = []
     mean_iou = summary.mean_iou
-    if mean_iou is None or not math.isfinite(mean_iou):
+    if layout == "yolo-obb":
+        fill = getattr(summary, "mean_fill", None)
+        upright = getattr(summary, "mean_upright_fill", None)
+        if _is_number(fill) and _is_number(upright):
+            fill_percent, upright_percent = round(fill * 100), round(upright * 100)
+            lines.append((
+                f"Rotated boxes made from {summary.instances:,} masks; the objects fill {fill_percent}% of their box on average "
+                f"({upright_percent}% of an upright box).",
+                {"maskCount": summary.instances, "boxFillPercent": fill_percent, "uprightFillPercent": upright_percent},
+            ))
+        else:
+            lines.append((f"Rotated boxes made from {summary.instances:,} masks.", {"maskCount": summary.instances}))
+    elif mean_iou is None or not math.isfinite(mean_iou):
         lines.append((f"Outlines made from {summary.instances:,} masks.", {"maskCount": summary.instances}))
     else:
         percent = round(mean_iou * 100)
@@ -626,6 +640,10 @@ def outline_summary_lines(summary) -> list[tuple[str, dict[str, int]]]:
             line = f"{frames} left out: " + ", ".join(f"{count:,} because {words}" for _, words, count in reasons) + "."
         lines.append((line, {"framesLeftOut": total, **{key: count for key, _, count in reasons}}))
     return lines
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _write_frame_manifest(version_dir: Path, request: dict) -> None:

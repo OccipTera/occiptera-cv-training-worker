@@ -105,3 +105,48 @@ def test_a_segment_run_trains_on_a_polygon_dataset_and_produces_the_documents(tm
             assert len(detection["polygon"]) <= 200
             for x, y in detection["polygon"]:
                 assert 0 <= x <= 1 and 0 <= y <= 1
+
+
+@pytest.mark.slow
+def test_an_obb_run_trains_on_a_rotated_box_dataset_and_produces_the_documents(tmp_path):
+    """A real 1-epoch oriented-box run on CPU: the adapter's metric ids, the documents and the sample predictions.
+
+    The fixture's labels are four-corner rows, the shape the ``yolo-obb`` view writes. Skips when ultralytics is
+    missing or the oriented-box weights are not baked in or cached (nothing is downloaded here).
+    """
+    pytest.importorskip("ultralytics", reason="ultralytics is not installed")
+    from ultralytics import YOLO
+
+    from cvf_core.domain.training_contract import load_training_contract
+    from cvf_core.domain.training_results import parse_result_document
+    from training_worker.adapters.ultralytics_obb import UltralyticsObbAdapter
+
+    adapter = UltralyticsObbAdapter()
+    data_yaml = _polygon_dataset(tmp_path)
+    try:
+        model = YOLO("yolo26n-obb.pt", task="obb")
+    except Exception:  # noqa: BLE001 - offline or no weights: the smoke test skips
+        pytest.skip("the oriented-box weights cannot be loaded offline")
+
+    seen = {}
+    model.add_callback("on_train_end", lambda trainer: seen.update(trainer=trainer))
+    model.add_callback("on_fit_epoch_end", lambda trainer: seen.setdefault("values", adapter.epoch_metrics(trainer)))
+    model.train(
+        data=str(data_yaml), project=str(tmp_path / "runs"), name="obb", exist_ok=True,
+        device="cpu", workers=0,
+        **adapter.framework_args({"epochs": 1, "batchSize": 2, "imageSize": 64, "augmentation": "off"}),
+    )
+    trainer = seen["trainer"]
+
+    contract = load_training_contract()
+    values = seen["values"]
+    assert {"trainAngleLoss", "valAngleLoss"} <= set(values)
+    assert set(values) == {metric.id for metric in contract.metrics_for(adapter.family)}
+
+    for document in adapter.result_documents(trainer, ["thing"]):
+        assert parse_result_document(contract, document["type"], json.dumps(document).encode()) == document
+    best = tmp_path / "runs" / "obb" / "weights" / "best.pt"
+    assert best.is_file()
+    (document,) = adapter.sample_predictions(trainer, ["thing"], best, tmp_path / "out")
+    assert document["type"] == "sample-predictions"
+    assert parse_result_document(contract, document["type"], json.dumps(document).encode()) == document
