@@ -1,11 +1,15 @@
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from training_worker.train_yolo import _select_dataloader_workers, main
+from cvf_core.domain.catalog import load_catalog
+from cvf_core.domain.training_contract import load_training_contract
+from training_worker.adapters import ADAPTERS, UltralyticsDetectAdapter
+from training_worker.train_yolo import MODEL_NOT_AVAILABLE, _select_dataloader_workers, main
 
 
 class _Matrix:
@@ -403,7 +407,10 @@ def test_the_task_gate_accepts_segment_and_refuses_anything_else(
 ):
     """The runner accepts the segment task the handler sets for the segment family, and nothing else."""
     _, result, _, exit_code = _run_worker(
-        tmp_path / "segment", monkeypatch, worker_env, _worker_request(worker_env, "train-gate-segment", task="segment")
+        tmp_path / "segment", monkeypatch, worker_env,
+        _worker_request(
+            worker_env, "train-gate-segment", task="segment", family="ultralytics.segment", modelId="yolo26n-seg"
+        ),
     )
     assert result["status"] == "completed" and exit_code is None
 
@@ -719,3 +726,92 @@ def test_a_full_disk_after_the_result_is_written_leaves_the_run_complete(tmp_pat
     _, result, records, exit_code = _run_worker(tmp_path, monkeypatch, worker_env, request)
 
     assert result["status"] == "completed" and exit_code is None
+
+
+def _assert_refused_before_yolo(recorded, result, records, exit_code):
+    assert result["status"] == "failed" and exit_code == 1
+    assert result["error"] == MODEL_NOT_AVAILABLE
+    assert "weights" not in recorded  # YOLO was never constructed
+    assert any(r["level"] == "error" and MODEL_NOT_AVAILABLE in r["message"] for r in records)
+    assert not any("base model" in r["message"] for r in records)
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    ["../x", "/abs/x", "C:\\x", "https://h/x", "nope", "yolo26n.pt", "../yolo26n", "", None, ["yolo26n"]],
+)
+def test_a_model_the_catalogue_does_not_name_never_reaches_yolo(tmp_path, monkeypatch, worker_env, model_id):
+    _assert_refused_before_yolo(*_run_worker(
+        tmp_path, monkeypatch, worker_env, _worker_request(worker_env, "train-unknown-model", modelId=model_id)
+    ))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"modelId": "yolo26n-seg", "family": "ultralytics.detect"},
+        {"modelId": "yolo26n-seg"},
+        {"modelId": "yolo26n", "family": "ultralytics.segment", "task": "segment"},
+        {"modelId": "rfdetr-nano"},
+        {"modelId": "yolo26n-seg", "family": "ultralytics.segment", "task": "detect"},
+        {"modelId": "yolo26n", "task": "obb"},
+    ],
+    ids=["segment-model-as-detect", "segment-model-no-family", "detect-model-as-segment", "other-framework",
+         "task-not-the-familys", "detect-model-as-obb"],
+)
+def test_a_model_of_another_family_or_task_never_reaches_yolo(tmp_path, monkeypatch, worker_env, extra):
+    _assert_refused_before_yolo(*_run_worker(
+        tmp_path, monkeypatch, worker_env, _worker_request(worker_env, "train-wrong-family", **extra)
+    ))
+
+
+@pytest.mark.parametrize("model_folder", [False, True], ids=["image", "model-folder"])
+def test_a_segment_run_loads_the_catalogue_file(tmp_path, monkeypatch, worker_env, model_folder):
+    monkeypatch.delenv("OCCIPLAB_MODEL_DIR", raising=False)
+    monkeypatch.delenv("YOLO_CONFIG_DIR", raising=False)
+    folder = tmp_path / "models-on-this-machine"
+    if model_folder:
+        monkeypatch.setenv("OCCIPLAB_MODEL_DIR", str(folder))
+        monkeypatch.setenv("YOLO_CONFIG_DIR", str(tmp_path / "config"))
+    recorded, result, _, _ = _run_worker(tmp_path, monkeypatch, worker_env, _worker_request(
+        worker_env, "train-segment-name", modelId="yolo26n-seg", family="ultralytics.segment", task="segment"
+    ))
+
+    assert result["status"] == "completed"
+    expected = str(folder / "weights" / "yolo26n-seg.pt") if model_folder else "yolo26n-seg.pt"
+    assert (recorded["weights"], recorded["task"]) == (expected, "segment")
+
+
+def test_a_request_without_a_model_id_keeps_the_default(tmp_path, monkeypatch, worker_env):
+    monkeypatch.delenv("OCCIPLAB_MODEL_DIR", raising=False)
+    request = _worker_request(worker_env, "train-default-model")
+    del request["modelId"]
+    recorded, result, _, _ = _run_worker(tmp_path, monkeypatch, worker_env, request)
+
+    assert result["status"] == "completed"
+    assert recorded["weights"] == "yolov8n.pt"
+
+
+def test_a_catalogue_id_ending_in_obb_loads_exactly_that_file(tmp_path, monkeypatch, worker_env):
+    """No suffix is added: the pinned core has no oriented-box family yet, so the catalogue and contract are fixtures."""
+    contract = load_training_contract()
+    detect = contract.family("ultralytics.detect")
+    with_obb = replace(contract, families=(*contract.families, replace(detect, id="ultralytics.obb", task="obb")))
+    catalog = load_catalog()
+    model = replace(catalog.training_models[0], id="yolo26n-obb", family="ultralytics.obb")
+    with_model = replace(catalog, training_models=(*catalog.training_models, model))
+
+    class ObbAdapter(UltralyticsDetectAdapter):
+        family = "ultralytics.obb"
+
+    monkeypatch.setitem(ADAPTERS, "ultralytics.obb", ObbAdapter)
+    monkeypatch.setattr("cvf_core.domain.training_contract.load_training_contract", lambda: with_obb)
+    monkeypatch.setattr("cvf_core.domain.catalog.load_catalog", lambda: with_model)
+    monkeypatch.delenv("OCCIPLAB_MODEL_DIR", raising=False)
+    recorded, result, _, _ = _run_worker(tmp_path, monkeypatch, worker_env, _worker_request(
+        worker_env, "train-obb-name", modelId="yolo26n-obb", family="ultralytics.obb", task="obb"
+    ))
+
+    assert result["status"] == "completed"
+    assert (recorded["weights"], recorded["task"]) == ("yolo26n-obb.pt", "obb")
+

@@ -68,6 +68,7 @@ from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
 from training_worker import predictions, sandbox
 from training_worker import training_service as legacy
 from training_worker.runners import UnsupportedFamilyError, resolve_family
+from training_worker.train_yolo import MODEL_NOT_AVAILABLE
 
 KILL_GRACE_SECONDS = 15
 POLL_SECONDS = 1.0
@@ -276,6 +277,9 @@ def _run_training(ctx: RunContext) -> dict:
         # categorised message to the API.
         raw_error = (result.error if result is not None else None) or f"training worker exited with code {process.returncode}"
         print(f"[training {run_id}] failed: {raw_error}", flush=True)
+        # The worker's own fixed refusal reaches the user; core's categories do not know it.
+        if raw_error == MODEL_NOT_AVAILABLE:
+            raise NonRetryable(MODEL_NOT_AVAILABLE)
         raise NonRetryable(classify_training_error(raw_error))
 
 

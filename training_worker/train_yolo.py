@@ -32,6 +32,26 @@ from training_worker.adapters import adapter_for
 
 SHARED_MEMORY_PER_WORKER = 1024 * 1024 * 1024
 
+# The handler passes this one message on to the user as it is.
+MODEL_NOT_AVAILABLE = (
+    "This model is not available in this training component. Update the connector, or choose another model."
+)
+
+
+def _base_weights_name(model_id: object, family_id: str, task_type: str) -> str:
+    """The base weights file of the requested model, named by this worker's own catalogue.
+
+    The id comes from a queue message and the name ends up in a file path, a download address and a pickle load,
+    so nothing is built from the request string: the model must be in the catalogue, under the family being trained.
+    """
+    from cvf_core.domain.catalog import load_catalog
+    from cvf_core.domain.training_contract import load_training_contract
+
+    model = load_catalog().training_model(model_id)
+    if model is None or model.family != family_id or load_training_contract().family(model.family).task != task_type:
+        raise ValueError(MODEL_NOT_AVAILABLE)
+    return f"{model.id}.pt"
+
 
 def _localize_data_yaml(data_yaml: Path, data_dir: Path) -> None:
     """Point ``data.yaml`` at this worker's copy of the dataset.
@@ -321,6 +341,9 @@ def main() -> None:
     try:
         family = request.get("family")
         adapter = adapter_for(family)
+        if task_type not in {"detect", "segment", "obb"}:
+            raise ValueError(f"Unsupported YOLO task type: {task_type}")
+        weights_name = _base_weights_name(model_id, adapter.family, task_type)
         if "parameters" in request:
             from cvf_core.domain.training_contract import load_training_contract, validate_parameters
 
@@ -422,9 +445,6 @@ def main() -> None:
             curated=True,
         )
 
-        if task_type not in {"detect", "segment", "obb"}:
-            raise ValueError(f"Unsupported YOLO task type: {task_type}")
-        weights_name = f"{model_id}-obb.pt" if task_type == "obb" else f"{model_id}.pt"
         _log(log_file, run_id, f"Loading base model '{weights_name}'…", curated=True)
         from training_worker.weights import base_weights_reference, configure_ultralytics
         configure_ultralytics()
