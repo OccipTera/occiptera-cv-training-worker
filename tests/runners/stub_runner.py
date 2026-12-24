@@ -101,6 +101,38 @@ def run_probe(spec, out_dir):
         json.dump(results, stream)
 
 
+def run_classify(request, out_dir, data_dir, event, finish):
+    """A classification run: counts the pictures it was handed, writes a crop-summary of its own (the worker must not publish it) and the weights."""
+    import pickle
+    import zipfile
+    from collections import OrderedDict
+
+    seen = {split: sorted(glob.glob(os.path.join(data_dir, split, "*", "*.jpg"))) for split in ("train", "val")}
+    with open(os.path.join(out_dir, "seen.json"), "w", encoding="utf-8") as stream:
+        json.dump({
+            "train": len(seen["train"]), "val": len(seen["val"]), "classNames": request["class_names"], "images": request["images"],
+            "keys": sorted(request), "baseWeights": request.get("base_weights"),
+        }, stream)
+    if not seen["train"] or not seen["val"]:
+        finish("failed", error="the class folders are empty")
+        return 1
+    event(message="Epoch 1/1 completed", curated=True, percent=100.0)
+    own = {
+        "type": "crop-summary", "version": 1, "classes": ["written by the runner"], "padding": 0.4, "shape": "square", "minSide": 1,
+        "maxPerObject": 1, "splitBy": "object", "perClass": [], "skipped": {"tooSmall": 0, "degenerate": 0, "noObject": 0}, "thinned": 0,
+        "classesWithoutValidation": [],
+    }
+    with open(os.path.join(out_dir, "crop-summary.json"), "w", encoding="utf-8") as stream:
+        json.dump(own, stream)
+    with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as stream:
+        json.dump({"documents": [{"type": "crop-summary", "file": "crop-summary.json"}]}, stream)
+    weights = os.path.join(out_dir, "best.pth")
+    with zipfile.ZipFile(weights, "w") as archive:
+        archive.writestr("archive/data.pkl", pickle.dumps(OrderedDict(arch="stub", class_names=request["class_names"]), protocol=2))
+    finish("completed", bestWeightsFile=weights, metrics={})
+    return 0
+
+
 def main() -> int:
     request_file, result_file, events_file = sys.argv[1:4]
     with open(request_file, encoding="utf-8") as stream:
@@ -131,6 +163,9 @@ def main() -> int:
     if mode == "crash":
         sys.stderr.write("stub runner crashed\n")
         return 3
+
+    if request.get("layout") == "classification-folders":
+        return run_classify(request, out_dir, data_dir, event, finish)
 
     annotations = os.path.join(data_dir, "annotations", "instances_train.json")
     images = glob.glob(os.path.join(data_dir, "images", "train", "*.jpg"))
