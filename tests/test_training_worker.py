@@ -26,13 +26,14 @@ class _Matrix:
         return self.rows
 
 
-def _run_worker(tmp_path, monkeypatch, worker_env, request, matrix=None, epochs_run=None):
+def _run_worker(tmp_path, monkeypatch, worker_env, request, matrix=None, epochs_run=None, extra_metrics=None):
     """Run the worker's main() over a fake torch/ultralytics and a request file.
 
     Returns ``(recorded, result, records, exit_code)``: what ``model.train`` received, the result
     payload, the log records and the ``SystemExit`` code (``None`` when main() returned).
     ``matrix`` is the confusion matrix the fake validator holds (none by default); ``epochs_run`` is how many epochs
-    the fake trains (None: one report of a 2-epoch run; a number: that many, then the final validation of best.pt reports once more, as Ultralytics does).
+    the fake trains (None: one report of a 2-epoch run; a number: that many, then the final validation of best.pt reports once more, as Ultralytics does);
+    ``extra_metrics`` are extra keys the fake trainer's metrics hold (none by default).
     ``recorded`` has no ``train_options`` when the run fails before training starts.
     """
     from cvf_core.blob import keys
@@ -88,6 +89,7 @@ def _run_worker(tmp_path, monkeypatch, worker_env, request, matrix=None, epochs_
                     "val/box_loss": 0.2,
                     "val/cls_loss": 0.3,
                     "val/dfl_loss": 0.4,
+                    **(extra_metrics or {}),
                 },
             )
             self.callbacks["on_train_start"](trainer)
@@ -583,6 +585,39 @@ def test_an_epoch_record_carries_the_neutral_metrics(tmp_path, monkeypatch, work
     }
     # the human sentence stays
     assert any("Epoch 1/2 completed in" in r["message"] and "train box_loss 0.1230" in r["message"] for r in records)
+
+
+def test_a_segmentation_run_shows_the_mask_metrics_in_the_log_lines(tmp_path, monkeypatch, worker_env):
+    """The epoch and completion lines carry the mask entries; the result's metrics carry no mask key."""
+    _, result, records, exit_code = _run_worker(
+        tmp_path, monkeypatch, worker_env,
+        _worker_request(worker_env, "train-seg-mask-metrics", modelId="yolo26n-seg", family="ultralytics.segment", task="segment"),
+        extra_metrics={"metrics/mAP50-95(M)": 0.55, "metrics/mAP50(M)": 0.8},
+    )
+
+    assert result["status"] == "completed" and exit_code is None
+    messages = [record["message"] for record in records]
+    (epoch_line,) = [item for item in messages if "Epoch 1/2 completed in" in item]
+    # The mask entries sit directly after the box mAP50-95 entry, before the val losses.
+    assert "mAP50-95 0.5000, mask mAP50-95 0.5500, mask mAP50 0.8000, val box loss 0.2000" in epoch_line
+    (completion,) = [item for item in messages if item.startswith("Training completed.")]
+    assert "val_mAP50_95=0.5000, mask mAP50-95 0.5500, mask mAP50 0.8000)" in completion
+    # The result and the heartbeat contract are unchanged: no mask key in the result's metrics.
+    assert result["metrics"] == {"val_precision": 0.8, "val_recall": 0.7, "val_mAP50": 0.75, "val_mAP50_95": 0.5}
+
+
+def test_a_detection_run_never_shows_mask_entries_even_when_the_metrics_hold_them(tmp_path, monkeypatch, worker_env):
+    """The mask entries are for the segment task only: a detect run's lines stay as they are."""
+    _, result, records, _ = _run_worker(
+        tmp_path, monkeypatch, worker_env,
+        _worker_request(worker_env, "train-detect-mask-keys-held"),
+        extra_metrics={"metrics/mAP50-95(M)": 0.55, "metrics/mAP50(M)": 0.8},
+    )
+
+    assert result["status"] == "completed"
+    assert result["metrics"] == {"val_precision": 0.8, "val_recall": 0.7, "val_mAP50": 0.75, "val_mAP50_95": 0.5}
+    messages = [record["message"] for record in records]
+    assert not any("mask mAP50" in item for item in messages)
 
 
 def test_results_are_written_beside_the_weights(tmp_path, monkeypatch, worker_env):

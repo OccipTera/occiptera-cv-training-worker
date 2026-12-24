@@ -37,6 +37,9 @@ MODEL_NOT_AVAILABLE = (
     "This model is not available in this training component. Update the connector, or choose another model."
 )
 
+# The segmentation mask metrics the trainer reports, in the order the log lines show them.
+MASK_METRICS = (("mask mAP50-95", "metrics/mAP50-95(M)"), ("mask mAP50", "metrics/mAP50(M)"))
+
 
 def _base_weights_name(model_id: object, family_id: str, task_type: str) -> str:
     """The base weights file of the requested model, named by this worker's own catalogue.
@@ -457,6 +460,7 @@ def main() -> None:
         epoch_state = {"done": 0}
         progress_state = {"epoch_started": time.monotonic(), "last_batch_log": 0}
         final_metrics: dict[str, float] = {}
+        mask_final: dict[str, float] = {}  # the segmentation mask metrics, kept out of the result and the epoch points
         class_names = _class_names(data_yaml)
         epoch_points: list[dict] = []
         result_documents: list[dict] = []
@@ -488,6 +492,13 @@ def main() -> None:
                 if name in epoch_details:
                     final_metrics[f"val_{name.replace('-', '_')}"] = epoch_details[name]
             epoch_details.update(_learning_rates(trainer))
+            mask_details: list[tuple[str, float]] = []
+            if task_type == "segment":
+                for label, key in MASK_METRICS:
+                    value = _metric_value(metrics, key)
+                    if value is not None:
+                        mask_details.append((label, value))
+                        mask_final[label] = value
             logged_epoch = min(completed, actual_total)
             point = None
             if not epoch_points or logged_epoch > epoch_points[-1]["epoch"]:
@@ -496,9 +507,15 @@ def main() -> None:
                 epoch_points.append(point)
                 del epoch_points[:-MAX_EPOCH_POINTS]
             elapsed = time.monotonic() - progress_state["epoch_started"]
-            detail_text = ", ".join(
-                f"{name} {value:.4f}" for name, value in epoch_details.items()
-            )
+            entries = list(epoch_details.items())
+            if mask_details:
+                # The mask entries sit directly after the box mAP50-95 entry, before the val losses.
+                position = next(
+                    (index + 1 for index, (name, _) in enumerate(entries) if name == "mAP50-95"),
+                    next((index for index, (name, _) in enumerate(entries) if name == "val box loss"), len(entries)),
+                )
+                entries[position:position] = mask_details
+            detail_text = ", ".join(f"{name} {value:.4f}" for name, value in entries)
             suffix = f" — {detail_text}" if detail_text else ""
             _log(
                 log_file, run_id,
@@ -671,6 +688,17 @@ def main() -> None:
         if map5095 is not None:
             metrics["val_mAP50_95"] = map5095
         metric_summary = ", ".join(f"{name}={value:.4f}" for name, value in metrics.items())
+        mask_summary_parts: list[str] = []
+        if task_type == "segment":
+            for label, key in MASK_METRICS:
+                value = _metric_value(results, key)
+                if value is None:
+                    value = mask_final.get(label)
+                if value is not None:
+                    mask_summary_parts.append(f"{label} {value:.4f}")
+        if mask_summary_parts:
+            mask_summary = ", ".join(mask_summary_parts)
+            metric_summary = f"{metric_summary}, {mask_summary}" if metric_summary else mask_summary
         save_dir = Path(save_dir) if save_dir else model_dir / run_id
         completion = (
             f"Training completed. Results saved to: {save_dir}. "
