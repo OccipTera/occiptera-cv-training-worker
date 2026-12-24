@@ -2,6 +2,10 @@ name: Deploy the training worker
 
 # A push to development builds the image and deploys it to dev. A manual run can choose prod, which waits for the environment's
 # reviewers. Only this worker's image changes; the infrastructure repository owns everything else about the job.
+# Dev has no GPU jobs (enableGpuProfile is off in parameters/dev.bicepparam), so there is nothing to deploy to: a push to
+# development runs the checks and the image build in CI only. Set the repository variable GPU_DEPLOY_ENABLED to true once
+# the dev infrastructure creates the job. A manual run always builds and pushes the image; it deploys to prod, and to dev only
+# once GPU_DEPLOY_ENABLED is true (until then the deploy job is skipped, not failed).
 on:
   push:
     branches: [development]
@@ -29,6 +33,7 @@ jobs:
 
   image:
     needs: ci
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.GPU_DEPLOY_ENABLED == 'true' }}
     uses: OccipTera/occiptera-cv-infrastructure/.github/workflows/build-image.yml@v1
     with:
       name: cvf-worker-training
@@ -43,6 +48,7 @@ jobs:
 
   deploy:
     needs: image
+    if: ${{ inputs.environment == 'prod' || vars.GPU_DEPLOY_ENABLED == 'true' }}
     uses: OccipTera/occiptera-cv-infrastructure/.github/workflows/deploy-app.yml@v1
     with:
       environment: ${{ inputs.environment || 'dev' }}

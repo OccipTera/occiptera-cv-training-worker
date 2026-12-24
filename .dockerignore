@@ -16,3 +16,5 @@ checkpoints/
 Dockerfile*
 compose*.yaml
 pyproject.toml
+# The defaults for running from source point at the local emulators; the image ships appsettings.image.json instead.
+**/appsettings.json

@@ -1,0 +1,22 @@
+# The training role's runtime bundle for a user's own machine (design 10 section 7): what the shared builder packs.
+# It is built from a bundle-vX.Y.Z tag on a commit of development by the infrastructure repository's publish-bundle.yml (see the README,
+# "Release a bundle"); the version is the tag's, so this file carries none.
+role: training
+entryModule: training_worker.main
+python: "3.12"
+lockFile: bundle.lock.txt
+torch: { version: "2.13.0", vision: "0.28.0", cuda: "13.0" }
+codePackages: [training_worker, cvf_core]
+# No model weights are shipped: the YOLO base weights (yolov8n/s/m, yolo26n/s/m, detect and -obb, and yolo26n/s/m-seg for segmentation) and the plotting font (Arial.ttf)
+# are not in the bundle yet; where they come from at run time is an open question for the lead.
+# Every install of this role is hash-checked and wheels-only (bundle.lock.txt carries the hashes).
+requireHashes: true
+# The RF-DETR runner: its libraries in their own folder of the role layer, beside its script; PyTorch and the rest come from the base layer and the
+# worker's own packages. Nothing of it is in the code layer (a sandboxed runner is never granted that).
+runnerEnvironments:
+  - {id: rfdetr, lockFile: runners/rfdetr/requirements.lock, to: site-packages/cvf_runners/rfdetr/site}
+extraFiles:
+  - {from: runners/__init__.py, to: site-packages/cvf_runners/}
+  - {from: runners/rfdetr/run_rfdetr.py, to: site-packages/cvf_runners/rfdetr/}
+  # The export runner (workspace #236): a script only; it uses the base layer's torch and the role layer's Ultralytics, onnx and onnxruntime (bundle.lock.txt).
+  - {from: runners/export/run_export.py, to: site-packages/cvf_runners/export/}

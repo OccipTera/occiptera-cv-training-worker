@@ -1,0 +1,11 @@
+# Allowed "foundry" lines for scripts/check-names.sh (#335). One extended regular expression per line, matched against path:line:text.
+# Each entry names a file and a token and says why it stays and when it goes. The owner reviews every change to this file.
+
+
+# the sandbox capability cvfoundryTrainingRunner, kept for good (its SID derives from the name)
+^scripts/check-windows-sandbox\.ps1:[0-9]+:.*cvfoundryTrainingRunner
+^scripts/check_windows_sandbox\.py:[0-9]+:.*cvfoundryTrainingRunner
+^training_worker/sandbox/windows\.py:[0-9]+:.*cvfoundryTrainingRunner
+
+# the AppContainer profile and probe prefix, kept for good
+^training_worker/sandbox/windows\.py:[0-9]+:.*(CVFoundry\.(Runner|Probe)\.)

@@ -13,6 +13,7 @@ Log lines are JSONL records of the shape
 file and forwards each line to the client's terminal/progress bar.
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -20,6 +21,14 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from cvf_core.domain.training_results import (
+    MAX_EPOCH_POINTS,
+    downsample,
+    epoch_point,
+    metrics_series_document,
+)
+from training_worker.adapters import adapter_for
 
 SHARED_MEMORY_PER_WORKER = 1024 * 1024 * 1024
 
@@ -48,19 +57,25 @@ def _rebuild_images(source_video: dict, data_dir: Path, data_yaml: Path, scratch
     from cvf_core.blob.client import BlobModifiedError
     from cvf_core.domain.training_images import ensure_train_val_split, materialize_training_images
 
-    video_path = scratch_dir / "source-video"
-    _log(log_file, run_id, "Downloading the source video.", curated=True)
-    try:
-        blob.download(str(source_video["container"]), str(source_video["key"]), video_path,
-                      etag=source_video.get("etag") or None)
-    except BlobModifiedError as exc:
-        raise RuntimeError("The source video changed after it was checked (video.modified).") from exc
+    local_video = source_video.get("local_path")
+    video_path = Path(str(local_video)) if local_video else scratch_dir / "source-video"
+    if not local_video:
+        # No parent handed us a copy: fetch it here, pinned to the version the media check validated.
+        _log(log_file, run_id, "Downloading the source video.", curated=True)
+        try:
+            blob.download(str(source_video["container"]), str(source_video["key"]), video_path,
+                          etag=source_video.get("etag") or None)
+        except BlobModifiedError as exc:
+            raise RuntimeError("The source video changed after it was checked (video.modified).") from exc
     try:
         _log(log_file, run_id, "Rebuilding training images from the source video.", curated=True)
         image_count, _ = materialize_training_images(data_dir, video_path)
         _log(log_file, run_id, f"Prepared {image_count} training images.", curated=True)
         validation_count, independent = ensure_train_val_split(data_dir, data_yaml)
     finally:
+        # Free the disk as soon as the frames are cut, whoever downloaded the video: it can be several GB and training
+        # runs for hours afterwards. (A handed-over copy is also removed with the handler's scratch folder; a missing
+        # file is no problem there.)
         video_path.unlink(missing_ok=True)
     if independent:
         _log(log_file, run_id,
@@ -73,12 +88,13 @@ def _rebuild_images(source_video: dict, data_dir: Path, data_yaml: Path, scratch
 
 
 def _log(log_file: Path, run_id: str, message: str, level: str = "info",
-         percent: float | None = None, curated: bool = False) -> None:
+         percent: float | None = None, curated: bool = False, epoch_metrics: dict | None = None) -> None:
     """Append one JSONL record to the run's log file.
 
     ``curated`` marks the human-readable, high-level lines that the API is
     allowed to forward to its console and the client terminal. The key is
-    omitted when ``curated`` is false so older readers keep working.
+    omitted when ``curated`` is false so older readers keep working. ``epoch_metrics`` is a finished
+    epoch's point (``epoch`` plus contract metric ids), written as ``epochMetrics``.
     """
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -91,6 +107,8 @@ def _log(log_file: Path, run_id: str, message: str, level: str = "info",
         record["percent"] = round(float(percent), 2)
     if curated:
         record["curated"] = True
+    if epoch_metrics:
+        record["epochMetrics"] = epoch_metrics
     with log_file.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record) + "\n")
         stream.flush()
@@ -124,6 +142,8 @@ def _as_float(value) -> float | None:
 def _training_losses(trainer) -> dict[str, float]:
     values = getattr(trainer, "tloss", None)
     names = getattr(trainer, "loss_names", None)
+    if hasattr(values, "items"):  # Ultralytics 8.4 keeps the running losses as a name-to-value map
+        return {str(n): v for n, raw in values.items() if (v := _as_float(raw)) is not None}
     if values is None or names is None:
         return {}
     try:
@@ -153,6 +173,77 @@ def _learning_rates(trainer) -> dict[str, float]:
         for index, group in enumerate(groups)
         if (value := _as_float(group.get("lr"))) is not None
     }
+
+
+def _class_names(data_yaml: Path) -> list[str]:
+    """The class names ``data.yaml`` lists, in class-id order (it holds a list or an id-to-name map)."""
+    import yaml
+
+    names = (yaml.safe_load(data_yaml.read_text(encoding="utf-8")) or {}).get("names") or []
+    if isinstance(names, dict):
+        try:
+            names = [name for _, name in sorted(names.items(), key=lambda item: int(item[0]))]
+        except (TypeError, ValueError):
+            return []
+    return [str(name) for name in names]
+
+
+def _best_epoch(points: list[dict], metric_id: str) -> int | None:
+    """The epoch with the highest value of ``metric_id`` (the first of equals), or None when no point has it."""
+    candidates = [p for p in points if metric_id in p]
+    return max(candidates, key=lambda p: p[metric_id])["epoch"] if candidates else None
+
+
+def _write_results(out_dir: Path, adapter, points: list[dict], documents: list[dict]) -> list[str]:
+    """Write the metrics series, the adapter's documents and the ``results.json`` manifest into ``out_dir``.
+
+    Returns the document types written. The handler reads the manifest and nothing else.
+    """
+    from cvf_core.domain.training_contract import load_training_contract
+
+    contract = load_training_contract()
+    family = contract.family(adapter.family)
+    best_id = (family.best if family is not None else None) or contract.best
+    best_epoch = _best_epoch(points, best_id)
+    best_point = next((p for p in points if p["epoch"] == best_epoch), {})
+    final = {k: v for k, v in best_point.items() if k not in ("epoch", "boxLoss")}
+    series = metrics_series_document(downsample(points, MAX_EPOCH_POINTS, 20), final, best_epoch)
+    manifest = []
+    for document in [series, *documents]:
+        name = f"{document['type']}.json"
+        (out_dir / name).write_text(json.dumps(document), encoding="utf-8")
+        manifest.append({"type": document["type"], "file": name})
+    _write_manifest(out_dir, manifest)
+    return [entry["type"] for entry in manifest]
+
+
+def _write_manifest(out_dir: Path, manifest: list[dict]) -> None:
+    """Replace ``results.json`` in one step: this process may be stopped at any moment once the result is written."""
+    temporary = out_dir / "results.json.tmp"
+    temporary.write_text(json.dumps({"documents": manifest}), encoding="utf-8")
+    temporary.replace(out_dir / "results.json")
+
+
+def _add_sample_predictions(out_dir: Path, adapter, trainer, class_names: list[str], log_file: Path, run_id: str) -> None:
+    """Add the sample predictions to the results already written. Never raises: the run is complete without them."""
+    try:
+        documents = adapter.sample_predictions(trainer, class_names, out_dir / "best.pt", out_dir)
+        if not documents:
+            _log(log_file, run_id, "No sample predictions are available for this run.", curated=True)
+            return
+        manifest = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))["documents"]
+        for document in documents:
+            name = f"{document['type']}.json"
+            (out_dir / name).write_text(json.dumps(document), encoding="utf-8")
+            manifest.append({"type": document["type"], "file": name})
+        _write_manifest(out_dir, manifest)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - the pictures are optional
+        # Neither report may raise: a cp1252 console cannot print the message, a full disk cannot log it.
+        with contextlib.suppress(Exception):
+            print(f"Sample predictions left out: {exc}", flush=True)
+        with contextlib.suppress(Exception):
+            _log(log_file, run_id, f"No sample predictions are available for this run ({type(exc).__name__}).",
+                 level="warn", curated=True)
 
 
 def _dataset_summary(data_dir: Path) -> tuple[dict[str, int], int]:
@@ -199,9 +290,6 @@ def main() -> None:
     run_id = request["run_id"]
     model_id = request.get("modelId", "yolov8n")
     task_type = request.get("task", "detect")
-    epochs = int(request.get("epochs", 50))
-    batch = int(request.get("batchSize", 16))
-    image_size = int(request.get("imgsz", 640))
 
     log_file = log_path
     log_file.unlink(missing_ok=True)
@@ -210,12 +298,14 @@ def main() -> None:
     result_file = Path(result_path)
 
     def finish(status: str, model_path: str | None = None, error: str | None = None,
-               metrics: dict | None = None) -> None:
+               metrics: dict | None = None, best_weights_file: str | None = None) -> None:
         payload: dict = {
             "status": status,
             "returncode": 0 if status == "completed" else 1,
             "modelPath": model_path,
         }
+        if best_weights_file:
+            payload["bestWeightsFile"] = best_weights_file
         if metrics:
             payload["metrics"] = metrics
         if error:
@@ -227,9 +317,27 @@ def main() -> None:
     scratch_dir: Path | None = None
     data_dir: Path | None = None
     model_dir: Path | None = None
+    completed = False
     try:
-        from cvf_core.blob import StagingArea, build_blob_client, keys
+        family = request.get("family")
+        adapter = adapter_for(family)
+        if "parameters" in request:
+            from cvf_core.domain.training_contract import load_training_contract, validate_parameters
+
+            parameters = validate_parameters(load_training_contract(), adapter.family, request["parameters"])
+        else:
+            parameters = {
+                "epochs": int(request.get("epochs", 50)),
+                "batchSize": int(request.get("batchSize", 16)),
+                "imageSize": int(request.get("imgsz", 640)),
+            }
+        epochs = parameters.get("epochs", 50)
+        batch = parameters.get("batchSize", 16)
+        image_size = parameters.get("imageSize", 640)
+        framework_args = adapter.framework_args(parameters)
+        from cvf_core.blob import StagingArea, keys
         from cvf_core.settings import load_worker_settings
+        from cvf_core.worker.artifacts import worker_blob_client
 
         settings = load_worker_settings()
         if not run_id.startswith("train-") or "/" in run_id or "\\" in run_id or ".." in run_id:
@@ -243,7 +351,9 @@ def main() -> None:
 
         scratch_dir = Path(settings.upload_dir) / "training" / run_id
         model_dir = scratch_dir / "models"
-        staging = StagingArea(build_blob_client(settings), settings)
+        # The handler that spawned this process does the storage work (stages the data, hands over the source video,
+        # publishes the weights), so this process normally touches no storage at all and holds no credential.
+        staging: StagingArea | None = None
         local_data_dir = request.get("local_data_dir")
         if local_data_dir:
             # The handler already prepared the dataset on this machine.
@@ -253,6 +363,7 @@ def main() -> None:
             if request.get("data_prefix") != input_prefix:
                 raise ValueError("Training input prefix does not match the run id")
             data_dir = scratch_dir / "data"
+            staging = StagingArea(worker_blob_client(), settings)
             staged_count = staging.stage_prefix(container, input_prefix, data_dir)
             if staged_count == 0:
                 raise FileNotFoundError(f"No training data found at {container}/{input_prefix}")
@@ -264,8 +375,8 @@ def main() -> None:
         _localize_data_yaml(data_yaml, data_dir)
         source_video = request.get("source_video")
         if source_video:
-            _rebuild_images(source_video, data_dir, data_yaml, scratch_dir, build_blob_client(settings),
-                            log_file, run_id)
+            _rebuild_images(source_video, data_dir, data_yaml, scratch_dir,
+                            None if source_video.get("local_path") else worker_blob_client(), log_file, run_id)
         _log(log_file, run_id, f"Preparing training dataset from '{data_yaml}'.", curated=True)
         split_images, class_count = _dataset_summary(data_dir)
         _log(
@@ -297,20 +408,28 @@ def main() -> None:
         )
         if device == "cuda":
             _log(log_file, run_id, f"GPU: {torch.cuda.get_device_name(0)}", curated=True)
+        learning_rate = parameters.get("learningRate", "auto")
+        augmentation = parameters.get("augmentation", "standard")
+        patience = parameters.get("patience")
         _log(
             log_file,
             run_id,
             f"Training settings: epochs={epochs}, image size={image_size}, batch={batch}, "
-            f"workers={workers}, pretrained=True, mixed precision={amp}, optimizer=auto.",
+            f"learning rate={learning_rate}, augmentation={augmentation}, "
+            f"early stopping={'off' if patience is None else patience}, "
+            f"workers={workers}, pretrained=True, mixed precision={amp}, "
+            f"optimizer={framework_args['optimizer']}.",
             curated=True,
         )
 
-        if task_type not in {"detect", "obb"}:
+        if task_type not in {"detect", "segment", "obb"}:
             raise ValueError(f"Unsupported YOLO task type: {task_type}")
         weights_name = f"{model_id}-obb.pt" if task_type == "obb" else f"{model_id}.pt"
         _log(log_file, run_id, f"Loading base model '{weights_name}'…", curated=True)
+        from training_worker.weights import base_weights_reference, configure_ultralytics
+        configure_ultralytics()
         from ultralytics import YOLO
-        model = YOLO(weights_name, task=task_type)
+        model = YOLO(base_weights_reference(weights_name), task=task_type)
         _log(log_file, run_id, f"Loaded {task_type.upper()} base model '{weights_name}'.", curated=True)
 
         # Ultralytics emits fit-epoch callbacks after validation metrics update.
@@ -318,6 +437,10 @@ def main() -> None:
         epoch_state = {"done": 0}
         progress_state = {"epoch_started": time.monotonic(), "last_batch_log": 0}
         final_metrics: dict[str, float] = {}
+        class_names = _class_names(data_yaml)
+        epoch_points: list[dict] = []
+        result_documents: list[dict] = []
+        finished: dict = {}
 
         def on_fit_epoch_end(trainer) -> None:
             completed = max(epoch_state["done"] + 1, int(getattr(trainer, "epoch", -1)) + 1)
@@ -345,6 +468,13 @@ def main() -> None:
                 if name in epoch_details:
                     final_metrics[f"val_{name.replace('-', '_')}"] = epoch_details[name]
             epoch_details.update(_learning_rates(trainer))
+            logged_epoch = min(completed, actual_total)
+            point = None
+            if not epoch_points or logged_epoch > epoch_points[-1]["epoch"]:
+                # The final validation of best.pt fires this callback once more; only the first report of an epoch counts.
+                point = epoch_point(logged_epoch, adapter.epoch_metrics(trainer))
+                epoch_points.append(point)
+                del epoch_points[:-MAX_EPOCH_POINTS]
             elapsed = time.monotonic() - progress_state["epoch_started"]
             detail_text = ", ".join(
                 f"{name} {value:.4f}" for name, value in epoch_details.items()
@@ -356,7 +486,15 @@ def main() -> None:
                 f"{elapsed:.1f}s{suffix}",
                 percent=percent,
                 curated=True,
+                epoch_metrics=point,
             )
+
+        def on_train_end(trainer) -> None:
+            # The final validation of best.pt has run: its confusion matrix is on the trainer's validator.
+            finished["trainer"] = trainer
+            result_documents.extend(adapter.result_documents(trainer, class_names))
+            if not result_documents:
+                _log(log_file, run_id, "No confusion matrix is available for this run.", curated=True)
 
         def on_train_epoch_start(trainer) -> None:
             epoch = int(getattr(trainer, "epoch", epoch_state["done"]))
@@ -443,6 +581,7 @@ def main() -> None:
         model.add_callback("on_val_start", on_val_start)
         model.add_callback("on_val_end", on_val_end)
         model.add_callback("on_model_save", on_model_save)
+        model.add_callback("on_train_end", on_train_end)
 
         _log(
             log_file, run_id,
@@ -451,19 +590,16 @@ def main() -> None:
         )
         results = model.train(
             data=str(data_yaml),
-            epochs=epochs,
-            imgsz=image_size,
-            batch=batch,
             project=str(model_dir),
             name=run_id,
             exist_ok=True,
             pretrained=True,
             device=device,
             workers=workers,
-            optimizer="auto",
             amp=amp,
             verbose=False,
             save=True,
+            **framework_args,
         )
 
         _log(log_file, run_id, "Training epochs finished; locating the best checkpoint.", curated=True)
@@ -484,9 +620,28 @@ def main() -> None:
         # Copy best weights to a stable path so the API can report one location.
         stable = model_dir / "best.pt"
         shutil.copy2(best_pt, stable)
-        staging.publish_file(container, artifact_key, stable)
         model_reference = f"blob://{container}/{artifact_key}"
-        _log(log_file, run_id, f"Best checkpoint published to '{model_reference}'.", curated=True)
+        weights_out = request.get("local_model_dir")
+        results_written = False
+        if weights_out:
+            # The parent publishes: leave the weights where it can read them (this process's scratch is removed).
+            Path(str(weights_out)).mkdir(parents=True, exist_ok=True)
+            handed_over = Path(str(weights_out)) / "best.pt"
+            shutil.copy2(stable, handed_over)
+            best_weights_file = str(handed_over)
+            if epoch_points:
+                try:
+                    _write_results(Path(str(weights_out)), adapter, epoch_points, result_documents)
+                    results_written = True
+                except Exception as exc:  # noqa: BLE001 - the weights are what matters; the results are optional
+                    _log(log_file, run_id, f"The result documents could not be written: {exc}", level="warn", curated=True)
+            _log(log_file, run_id, "Best checkpoint saved; uploading it next.", curated=True)
+        else:
+            if staging is None:
+                staging = StagingArea(worker_blob_client(), settings)
+            staging.publish_file(container, artifact_key, stable)
+            best_weights_file = None
+            _log(log_file, run_id, f"Best checkpoint published to '{model_reference}'.", curated=True)
 
         metrics = dict(final_metrics)
         map50 = _metric_value(results, "metrics/mAP50(B)")
@@ -505,10 +660,23 @@ def main() -> None:
             completion += f" ({metric_summary})"
         _log(log_file, run_id, completion,
              percent=100.0, curated=True)
-        finish("completed", model_path=model_reference, metrics=metrics)
+        finish("completed", model_path=model_reference, metrics=metrics, best_weights_file=best_weights_file)
+        completed = True
+        # The pictures come last: the weights are handed over and the result is written, so a crash or a stall here
+        # loses only them (the parent stops a process that stays too long after its result).
+        if results_written and "trainer" in finished:
+            if not data_dir.resolve().is_relative_to(scratch_dir.resolve()):
+                shutil.rmtree(scratch_dir, ignore_errors=True)  # now, in case this process is stopped
+            _add_sample_predictions(Path(str(weights_out)), adapter, finished["trainer"], class_names, log_file, run_id)
         _log(log_file, run_id, f"Worker finished successfully for run {run_id}.",
              curated=True)
     except Exception as exc:  # noqa: BLE001 - any failure is a FAILED result
+        if completed:
+            # The result is already written: nothing may replace it with "failed" or change the exit code.
+            with contextlib.suppress(Exception):
+                _log(log_file, run_id, f"Training problem after the result was written: {type(exc).__name__}",
+                     level="warn", curated=True)
+            return
         message = (
             f"Training aborted: {exc}"
             if isinstance(exc, FileNotFoundError)

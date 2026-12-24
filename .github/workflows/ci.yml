@@ -22,6 +22,11 @@ jobs:
 
   image:
     # Build the image the way it is shipped and scan it. Nothing is pushed from a pull request.
+    # The shared build workflow asks for an OIDC token (it needs one only to push); a caller must grant
+    # at least what the called workflow asks for, or the whole run fails to start.
+    permissions:
+      id-token: write
+      contents: read
     uses: OccipTera/occiptera-cv-infrastructure/.github/workflows/build-image.yml@v1
     with:
       name: cvf-worker-training
@@ -31,3 +36,37 @@ jobs:
       free-disk: true
     secrets:
       core_token: ${{ secrets.CORE_TOKEN }}
+
+  names:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: No old product name outside .naming-allowlist
+        shell: bash
+        run: bash scripts/check-names.sh
+      - name: The check itself fails when it should
+        shell: bash
+        run: bash scripts/check-names.sh --self-test
+
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Known vulnerabilities in the locked packages (the runner's lock and the bundle's)
+        shell: bash
+        run: |
+          # One accepted advisory (owner decision, #423): GHSA-rr9w-vmjp-9cg9 / CVE-2026-137940, Pillow ImageMath integer
+          # divide or modulo crashes the process (medium; denial of service only). No fixed Pillow exists (13.0.0 is the latest),
+          # and nothing in this worker, core, the API, the media worker, rfdetr or ultralytics calls ImageMath. Remove this
+          # exception as soon as a fixed Pillow is released.
+          pip install pip-audit
+          pip-audit --require-hashes --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9 -r runners/rfdetr/requirements.lock
+          pip-audit --require-hashes --disable-pip --ignore-vuln GHSA-rr9w-vmjp-9cg9 -r bundle.lock.txt
+          pip-audit --require-hashes --disable-pip -r requirements_export.lock

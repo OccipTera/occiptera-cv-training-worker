@@ -5,4 +5,7 @@
 -r requirements_core.txt
 pytest==9.1.1
 opencv-python-headless==5.0.0.93
+# The sample prediction images and their font (the container image gets both from requirements_training.txt).
+pillow==13.0.0
+matplotlib==3.11.1
 ruff==0.15.12

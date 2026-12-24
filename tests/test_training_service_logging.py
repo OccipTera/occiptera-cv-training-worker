@@ -102,6 +102,19 @@ def test_map_completion_and_checkpoint_lines():
     ) == ("info", "worker.output", {})
 
 
+def test_map_device_and_settings_lines_reach_the_terminal():
+    for message in (
+        "Device: cuda",
+        "GPU: NVIDIA GeForce RTX 5080",
+        "Training settings: epochs=10, image size=640, batch=16, learning rate=auto, "
+        "augmentation=standard, early stopping=off, workers=4, pretrained=True, "
+        "mixed precision=True, optimizer=auto.",
+    ):
+        assert tsv._map_training_line(
+            {"curated": True, "level": "info", "message": message}
+        ) == ("info", "worker.output", {})
+
+
 def test_map_error_line():
     mapped = tsv._map_training_line(
         {"curated": True, "level": "error", "message": "Training failed: CUDA OOM"}
@@ -176,3 +189,27 @@ def test_tail_missing_file_is_a_noop(tmp_path):
     state = {"offset": 0, "seq": 0}
     tsv._tail_training_log("train-x", tmp_path / "nope.log.jsonl", None, state)
     assert state == {"offset": 0, "seq": 0}
+
+
+def test_what_the_runner_says_never_reaches_the_user():
+    from training_worker.handlers import training as handler
+
+    sent = []
+    handler.legacy._publish_training_event = lambda run_id, level, event, message, **meta: sent.append((event, message, meta))
+    import json
+    import tempfile
+    from pathlib import Path
+
+    log = Path(tempfile.mkdtemp()) / "events.jsonl"
+    lines = [
+        {"curated": True, "level": "error", "message": "Training failed: CUDA error at /srv/app/train.py line 4 on node-7"},
+        {"curated": True, "message": "Epoch 2/10 completed", "percent": 20.0},
+    ]
+    log.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in lines))
+    state = {"offset": 0, "seq": 0}
+    ctx = type("C", (), {"cancelled": False, "report": lambda *a, **k: None})()
+    handler._consume_log(ctx, "r1", log, None, state, [], 0.0, ("precision",), False)
+    assert [e for e, _, _ in sent] == ["training.failed", "training.progress"]
+    assert [m for _, m, _ in sent] == ["Training failed.", "Training in progress."]
+    assert sent[0][2]["error_category"] == "unknown"
+    assert sent[1][2]["milestone"] is True and sent[1][2]["eta_seconds"] >= 0 and sent[1][2]["epoch"] == 2

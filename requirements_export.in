@@ -1,0 +1,3 @@
+# The export runner needs these two beside torch and Ultralytics (onnxruntime is the CPU build; no onnxslim, no onnxscript).
+onnx==1.24.0
+onnxruntime==1.32.0

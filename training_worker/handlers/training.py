@@ -1,35 +1,92 @@
-"""Training handler for the queue runner (plan 03).
+"""Training handler for the queue runner.
 
-Runs ``training_worker.py`` (Ultralytics YOLO fine-tune) as a child process,
-exactly as the legacy poller did, but with private scratch files and the
-:class:`RunContext` for progress, epoch metrics and cancellation. The script
-already reads its dataset from blob and publishes ``best.pt`` itself, so the
-handler only supervises it.
+Picks the family's runner from the worker's own training contract, stages the dataset view the family
+trains on, starts the runner as a child process with private scratch files and the :class:`RunContext`
+for progress, epoch metrics and cancellation, and uploads what it leaves behind. The Ultralytics runner
+(``train_yolo.py``) starts exactly as it always has; an external runner starts with no credentials and
+gets a ready dataset and a request of local paths only. Everything a runner writes (events, result,
+manifest, documents, weights) is untrusted data: it goes through core's runner-protocol parsers and
+stays inside the run's output folder.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import math
 import os
 import re
+import shutil
 import signal
+import stat
 import subprocess
-import sys
 import tempfile
 import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
+from cvf_core.domain.catalog import load_catalog
+from cvf_core.domain.model_package import (
+    MANIFEST_FILE,
+    MAX_METRICS,
+    PACKAGE_DIR,
+    FileEntry,
+    build_manifest,
+    model_class_names,
+    sha256_file,
+)
+from cvf_core.domain.runner_protocol import (
+    MAX_EVENT_LINE_BYTES,
+    external_request,
+    parse_event_line,
+    parse_manifest,
+    parse_result,
+)
+from cvf_core.domain.training_contract import (
+    DEFAULT_FAMILY,
+    load_training_contract,
+    resolve_parameters,
+    validate_parameters,
+)
 from cvf_core.domain.training_errors import classify_training_error
+from cvf_core.domain.training_results import (
+    LEGACY_BOX_LOSS,
+    LIVE_POINTS,
+    MAX_DOCUMENT_BYTES,
+    MAX_EPOCH_POINTS,
+    MAX_PREDICTION_BYTES,
+    SAMPLE_PREDICTIONS,
+    downsample,
+    parse_result_document,
+)
+from cvf_core.downloads import DownloadRefused, DownloadTransportError, ensure_file
+from cvf_core.worker.envconfig import child_env, env_str
 from cvf_core.worker.events import legacy_sink
 from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
+from training_worker import predictions, sandbox
 from training_worker import training_service as legacy
-from training_worker.training_metrics import parse_epoch_metrics
+from training_worker.runners import UnsupportedFamilyError, resolve_family
 
 KILL_GRACE_SECONDS = 15
 POLL_SECONDS = 1.0
-MAX_METRIC_POINTS = 1000
-
-_EPOCH_COMPLETED = re.compile(r"Epoch\s+(\d+)\s*/\s*(\d+)\s+completed", re.IGNORECASE)
+RESULTS_MANIFEST = "results.json"
+# How long the training process may stay once it has written a completed result (it still draws the sample predictions).
+AFTER_RESULT_SECONDS = 180
+# The most time an external runner may take before the run is stopped and failed as non-retryable.
+MAX_EXTERNAL_RUN_SECONDS = 12 * 3600
+JPEG_SIGNATURE = b"\xff\xd8\xff"
+# The part of the API's 24,000-byte heartbeat limit the live metric points may use.
+LIVE_POINTS_BYTES = 15_000
+# Event lines read per poll, so a runner that floods its events file cannot starve the heartbeat.
+MAX_EVENT_LINES_PER_POLL = 5000
+# Events an external runner may publish per poll; the rest of its lines still count for progress and metrics.
+MAX_EXTERNAL_EVENTS_PER_POLL = 50
+DEFAULT_LAYOUT = "yolo-boxes"
+# Where a family whose base weights come from the catalogue keeps them when the connector gives no model folder.
+IMAGE_MODEL_DIR = "/opt"
+RESULT_MISMATCH = "The training result does not match this run."
 
 
 def run_training(ctx: RunContext) -> dict:
@@ -45,104 +102,512 @@ def _run_training(ctx: RunContext) -> dict:
     run_id = str(request["run_id"])
     tenant_id = request.get("tenant_id")
 
-    with tempfile.TemporaryDirectory(prefix=f"train-{run_id}-") as scratch:
+    # The family, its task, layout and runner come from this worker's own contract, never from the request, and an
+    # unknown family or runner fails here, before anything is downloaded.
+    contract = load_training_contract()
+    try:
+        plan = resolve_family(contract, str(request.get("family") or DEFAULT_FAMILY))
+    except UnsupportedFamilyError as exc:
+        print(f"[training {run_id}] {exc}", flush=True)
+        raise NonRetryable(UNSUPPORTED_FAMILY) from exc
+    runner = plan.runner
+    if runner.external and not env_str("OCCIPLAB_RUN_DIR") and isinstance(request.get("source_video"), dict):
+        # In the cloud the worker fetches the video itself; a path a message carries is never cut into a runner's data.
+        request["source_video"] = {key: value for key, value in request["source_video"].items() if key != "local_path"}
+    if runner.external:
+        # Fail closed (1 of 2): an external runner never starts on a machine that cannot confine it, and nothing is downloaded first.
+        status = sandbox.available(connector=bool(env_str("OCCIPLAB_RUN_DIR")))
+        if not status.available:
+            print(f"[training {run_id}] {status.line()}", flush=True)
+            raise NonRetryable(SANDBOX_UNAVAILABLE_CONNECTOR if env_str("OCCIPLAB_RUN_DIR") else SANDBOX_UNAVAILABLE)
+    request["task"] = plan.task
+    metric_ids = _event_metric_ids(contract, plan.family)
+
+    boundary = None  # Windows: the run's AppContainer, closed when the run ends
+    with contextlib.ExitStack() as cleanup, tempfile.TemporaryDirectory(prefix=f"train-{run_id}-") as scratch:
+        cleanup.callback(lambda: _close_boundary(boundary, run_id))
         scratch_dir = Path(scratch)
-        request_file = scratch_dir / "request.json"
-        result_file = scratch_dir / "result.json"
-        log_file = scratch_dir / "worker.log.jsonl"
+        # An external runner works inside ``scratch/runner`` only (it may write there and nowhere else) and reads ``scratch/data``;
+        # the Ultralytics runner keeps its layout at the scratch root.
+        work_dir = scratch_dir / "runner" if runner.external else scratch_dir
+        if runner.external:
+            # The worker creates everything the runner writes to, so the runner never has to (and may not) create, replace or link
+            # a name in this folder: three folders, and the result and events files it may only write into.
+            for name in ("model-out", "tmp", "home"):
+                (work_dir / name).mkdir(parents=True, exist_ok=True)
+            for name in ("result.json", "events.jsonl"):
+                (work_dir / name).touch()
+            # Windows: the run's own container gets its two folders now, while they are empty, so what is staged inherits the
+            # access. Fail closed (2 of 3): a boundary that cannot be made means the runner is never started.
+            (scratch_dir / "data").mkdir(exist_ok=True)
+            try:
+                boundary = sandbox.prepare_run(run_id, scratch_dir / "data", work_dir)
+            except sandbox.SandboxUnavailableError as exc:
+                print(f"[training {run_id}] sandbox not prepared: {exc}", flush=True)
+                raise NonRetryable(SANDBOX_UNAVAILABLE_CONNECTOR if env_str("OCCIPLAB_RUN_DIR") else SANDBOX_UNAVAILABLE) from exc
+        request_file = work_dir / "request.json"
+        result_file = work_dir / "result.json"
+        log_file = work_dir / ("events.jsonl" if runner.external else "worker.log.jsonl")
 
         ctx.report("preparing", 0.0)
         ctx.check_cancel()
-        data_dir, label_count = prepare_training_data(request, scratch_dir, ctx)
+        base_weights = _stage_base_weights(request, plan)
+        # Always the staged value (None clears what a queue message carried): this path is a grant for the runner to read.
+        request.pop("base_weights", None)
+        if base_weights:
+            request["base_weights"] = base_weights
+        if plan.layout in FRAME_SIZE_LAYOUTS:
+            # These views need the frame size, which the version's manifest holds but a machine run may not read:
+            # the source video says the same thing, in the pixels the boxes are in.
+            _fetch_source_video(request, scratch_dir, run_id)
+        staged = stage_training_view(request, scratch_dir, ctx, plan.layout)
+        data_dir = staged.data_dir
         request["local_data_dir"] = str(data_dir)
-        request_file.write_text(json.dumps(request), encoding="utf-8")
-        ctx.emit({
-            "scope": "training", "type": "log", "level": "info", "event": "training.prepared",
-            "message": f"Prepared {label_count} labelled frames; rebuilding images from the source video.",
-        })
+        if not (request.get("source_video") or {}).get("local_path"):
+            _fetch_source_video(request, scratch_dir, run_id)
+        # The training process touches no storage: it leaves the best weights here and this handler uploads them.
+        model_out = work_dir / "model-out"
+        request["local_model_dir"] = str(model_out)
+        if runner.external:
+            run_request = _prepare_external_request(request, plan, contract, staged, scratch_dir, ctx)
+            ctx.emit({
+                "scope": "training", "type": "log", "level": "info", "event": "training.prepared",
+                "message": "Training data is ready.", "data": {"frames": staged.summary.label_files},
+            })
+        else:
+            run_request = request
+            ctx.emit({
+                "scope": "training", "type": "log", "level": "info", "event": "training.prepared",
+                "message": "Training data is ready.", "data": {"frames": staged.summary.label_files},
+            })
+        request_file.write_text(json.dumps(run_request), encoding="utf-8")
 
         ctx.report("training", 0.0)
         ctx.check_cancel()
-        process = subprocess.Popen(
-            [sys.executable, str(legacy.WORKER_SCRIPT), str(request_file), str(result_file), str(log_file)],
-            start_new_session=os.name != "nt",
-        )
+        process = None
+        deadline = None
+        runner_output = None
+        shm_before = sandbox.shm_snapshot() if runner.external and getattr(runner, "shared_memory", False) else None
+        if not runner.external:
+            process = subprocess.Popen(
+                runner.command(request_file, result_file, log_file),
+                env=runner.environment(child_env()),
+                start_new_session=os.name != "nt",
+            )
         tail_state = {"offset": 0, "seq": 0}
         metrics: list[dict] = []
         percent = 0.0
+        stop_at = None
         try:
+            if runner.external:
+                # Started inside the try, so a cancel or an error right after the launcher reports still stops and cleans up.
+                runner_output = (scratch_dir / "runner-output.log").open("wb")  # what the runner prints; the worker owns it
+                process = _start_sandboxed(
+                    ctx, runner, run_id, request_file, result_file, log_file, work_dir, staged.data_dir, request, runner_output, boundary
+                )
+                deadline = time.monotonic() + (plan.max_run_seconds or MAX_EXTERNAL_RUN_SECONDS)
             while process.poll() is None:
                 if ctx.cancelled:
-                    legacy._terminate_worker(process)
+                    _stop(process, graceful=True)
                     raise Cancelled()
-                percent = _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent)
+                if deadline is not None and time.monotonic() >= deadline:
+                    print(f"[training {run_id}] the training run exceeded the maximum duration and was stopped", flush=True)
+                    _stop(process)
+                    raise NonRetryable("The training run took longer than the allowed time and was stopped.")
+                percent = _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids, runner.external)
+                if stop_at is None and _completed(result_file, model_out):
+                    stop_at = time.monotonic() + AFTER_RESULT_SECONDS
+                if stop_at is not None and time.monotonic() >= stop_at:
+                    print(f"[training {run_id}] the training process stayed after its result and was stopped", flush=True)
+                    _stop(process)
+                    break
                 time.sleep(POLL_SECONDS)
-            _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent)
+            _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids, runner.external)
         finally:
-            if process.poll() is None:
-                _kill(process)
+            if runner.external:
+                # Always end the whole group, also when the leader exited on its own: a child it left behind must not outlive the run.
+                if process is not None:
+                    process.stop()
+                if runner_output is not None:
+                    runner_output.close()
+                # Nothing the runner left in the shared memory folder may reach the next run (or be linked into its output).
+                shm_clean = sandbox.shm_cleanup(shm_before)
+                if not shm_clean:  # sticky: this worker runs no further external runner until it is restarted
+                    sandbox.mark_unsafe("shared memory left by a runner could not be removed")
+                    print(f"[training {run_id}] files the runner left in shared memory could not be removed", flush=True)
+                if process is not None and process.returncode not in (0, None):
+                    _log_runner_output(run_id, scratch_dir / "runner-output.log")
+                if not shm_clean:
+                    raise NonRetryable(RUNNER_NOT_STOPPED)  # replaces a cancel or an error: a failed cleanup is not hidden
+            elif process.poll() is None:
+                _stop(process)
 
         if ctx.cancelled:
             raise Cancelled()
-        result = _read_result(result_file)
-        status = result.get("status")
+        if runner.external:
+            if not process.group_clean:
+                print(f"[training {run_id}] a process of the runner could not be stopped", flush=True)
+                raise NonRetryable(RUNNER_NOT_STOPPED)
+            if getattr(process, "disk_limit_exceeded", False):
+                raise NonRetryable("The model family's run wrote too much to the disk, so it was stopped.")
+            # Nothing of the runner is alive now. The folder it wrote to must still hold plain files and folders only.
+            _check_runner_output(work_dir, run_id)
+        result = _parse_runner_result(result_file, model_out)
+        status = result.status if result is not None else None
         if status == "cancelled":
             raise Cancelled()
         if status == "completed" or (status is None and process.returncode == 0):
+            weights = result.best_weights_file if result is not None else None
+            if weights is None and runner.external:
+                raise NonRetryable(RESULT_MISMATCH)
+            if runner.external:
+                _check_external_weights(weights, run_id)
+            weights_path = _publish_weights(request, run_id, {"bestWeightsFile": str(weights)} if weights else {}, model_out)
+            uploaded = _publish_results(request, run_id, model_out)
+            _publish_package(request, run_id, plan, contract, staged, weights_path, result, scratch_dir)
+            container = str(request.get("artifact_container") or request.get("data_container") or "")
             return {
-                "modelPath": result.get("modelPath"),
-                "metrics": metrics,
-                "metrics_final": result.get("metrics"),
+                "modelPath": f"blob://{container}/{request.get('artifact_key')}",
+                "metrics": downsample(metrics, LIVE_POINTS, 20),
+                "metrics_final": result.metrics if result is not None and result.metrics else None,
+                "results": uploaded,
             }
         # The raw error may hold paths or internals: log it here, send only a
         # categorised message to the API.
-        raw_error = str(result.get("error") or f"training worker exited with code {process.returncode}")
+        raw_error = (result.error if result is not None else None) or f"training worker exited with code {process.returncode}"
         print(f"[training {run_id}] failed: {raw_error}", flush=True)
         raise NonRetryable(classify_training_error(raw_error))
+
+
+SANDBOX_UNAVAILABLE = "This model family cannot run safely on this worker, so the run did not start."
+SANDBOX_UNAVAILABLE_CONNECTOR = (
+    "This model family cannot run safely on this computer yet, so the run did not start. Move the run to the cloud."
+)
+RUNNER_NOT_STOPPED = "The training run could not be stopped cleanly and was failed."
+# How long the launcher may take to report that the sandbox is in force.
+SANDBOX_APPLIED_SECONDS = sandbox.APPLIED_SECONDS
+UNSUPPORTED_FAMILY = "This worker cannot train that model family. Update the training component, or choose another model."
+# The views whose builder reads the frame size (the version's manifest.json): a run cannot read that file everywhere.
+FRAME_SIZE_LAYOUTS = ("yolo-polygons", "coco-boxes")
+
+
+def _event_metric_ids(contract, family_id: str) -> tuple[str, ...]:
+    """The metric ids a family's events may carry; the legacy ``boxLoss`` rides along with ``trainBoxLoss``."""
+    ids = contract.metric_ids_for(family_id)
+    return (*ids, LEGACY_BOX_LOSS) if "trainBoxLoss" in ids else ids
+
+
+def _parse_runner_result(result_file: Path, out_dir: Path):
+    """The runner's result as core reads it. None when there is no result file; a refused one fails the run."""
+    parsed = parse_result(result_file, out_dir)
+    if parsed is None and result_file.exists() and result_file.stat().st_size > 0:
+        raise NonRetryable(RESULT_MISMATCH)
+    return parsed
+
+
+def _start_sandboxed(ctx, runner, run_id: str, request_file, result_file, log_file, work_dir: Path, data_dir: Path, request: dict, output, boundary=None):
+    """Start an external runner inside the sandbox; fail closed (2 of 2) unless the launcher reports it applied."""
+    policy = sandbox.runner_policy(
+        data_dir, work_dir, request.get("base_weights"), getattr(runner, "read_paths", ()), getattr(runner, "shared_memory", False),
+        getattr(runner, "devices", True),
+    )
+    env = runner.environment(child_env())
+    for name in ("TMPDIR", "TMP", "TEMP"):
+        env[name] = str(work_dir / "tmp")
+    env["HOME"] = str(work_dir / "home")
+    refused = SANDBOX_UNAVAILABLE_CONNECTOR if env_str("OCCIPLAB_RUN_DIR") else SANDBOX_UNAVAILABLE
+    begun = time.monotonic()
+    try:
+        process = sandbox.start(policy, runner.command(request_file, result_file, log_file), env, work_dir, child_env(), output, **({'run': boundary} if boundary is not None else {}))
+    except sandbox.SandboxUnavailableError as exc:
+        print(f"[training {run_id}] sandbox not started: {exc}", flush=True)
+        raise NonRetryable(refused) from exc
+    try:
+        report = process.wait_applied(SANDBOX_APPLIED_SECONDS, lambda: ctx.cancelled)
+    except Exception as exc:
+        process.stop()  # whatever went wrong while waiting, nothing may keep running
+        print(f"[training {run_id}] sandbox status unreadable: {type(exc).__name__}", flush=True)
+        raise NonRetryable(refused) from exc
+    except BaseException:
+        process.stop()
+        raise
+    if not report.applied:
+        process.stop()
+        if ctx.cancelled:
+            raise Cancelled()
+        print(f"[training {run_id}] sandbox refused: {report.reason}", flush=True)
+        raise NonRetryable(refused)
+    print(
+        f"[training {run_id}] sandbox applied{'' if report.mode is None else f' mode={report.mode}'} abi={report.abi} net={report.net} start_ms={round((time.monotonic() - begun) * 1000)}",
+        flush=True,
+    )
+    return process
+
+
+def _close_boundary(boundary, run_id: str) -> None:
+    """End of a run: remove its AppContainer (Windows). A leftover is also removed when the worker next starts."""
+    if boundary is not None and not boundary.close():
+        print(f"[training {run_id}] the run's container could not be fully removed; it is removed when the worker restarts", flush=True)
+
+
+def _log_runner_output(run_id: str, path: Path, limit: int = 1024) -> None:
+    """The end of what a failed runner printed, to the worker's own log (never to the run's events).
+
+    It is third-party text: control characters are dropped and every line is prefixed, so it cannot pose as a log line.
+    """
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - limit))
+            tail = stream.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return
+    lines = ["".join(ch for ch in line if ch.isprintable()) for line in tail.splitlines()]
+    text = "\n".join(f"  runner> {line}" for line in lines if line.strip())
+    if text:
+        print(f"[training {run_id}] the runner's last output:\n{text}", flush=True)
+
+
+def _is_reparse(path) -> bool:
+    """A Windows junction or other reparse point (``os.lstat`` reports a junction as a plain folder)."""
+    return bool(getattr(os.lstat(path), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _check_runner_output(work_dir: Path, run_id: str) -> None:
+    """After the runner is dead: its output folder is a real folder holding plain files and folders, no links of any kind.
+
+    Landlock already denies the runner the right to make a link, so this is the worker's own check before it uploads
+    anything (a link out of ``model-out`` would make the worker read a file the runner may not).
+    """
+    problem = None
+    try:
+        root = os.lstat(work_dir / "model-out")
+        if not stat.S_ISDIR(root.st_mode) or _is_reparse(work_dir / "model-out"):
+            problem = "the output folder is not a folder"
+        for name in ("result.json", "events.jsonl"):
+            if problem is None and (not stat.S_ISREG(os.lstat(work_dir / name).st_mode) or _is_reparse(work_dir / name)):
+                problem = f"{name} is not a plain file"
+        def unreadable(error: OSError) -> None:
+            raise error  # a folder that cannot be listed is a folder that was not checked
+
+        for folder, dirs, files in os.walk(work_dir / "model-out", followlinks=False, onerror=unreadable):
+            if problem:
+                break
+            for name in (*dirs, *files):
+                mode = os.lstat(os.path.join(folder, name)).st_mode
+                if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)) or _is_reparse(os.path.join(folder, name)):
+                    problem = "the output folder holds a link or a special file"
+                    break
+    except OSError:
+        problem = "the output folder is missing"
+    if problem:
+        print(f"[training {run_id}] runner output refused: {problem}", flush=True)
+        raise NonRetryable(RESULT_MISMATCH)
+
+
+def _stage_base_weights(request: dict, plan) -> str | None:
+    """The local path of the model's base weights for a family whose weights the catalogue pins; None for the others.
+
+    The file is fetched once into ``{OCCIPLAB_MODEL_DIR or /opt}/weights``, checked against its pinned SHA-256, and
+    found there on the next run. A missing catalogue entry, a refused address or a wrong digest fails the run for good; a
+    failed fetch (network, server) is raised as a plain error so the run is retried.
+    """
+    if plan.weights != "catalog":
+        return None
+    model = load_catalog().training_model(request.get("modelId"))
+    if model is None or model.weights is None:
+        raise NonRetryable(WEIGHTS_UNAVAILABLE)
+    folder = Path(env_str("OCCIPLAB_MODEL_DIR", IMAGE_MODEL_DIR)) / "weights"
+    try:
+        staged = ensure_file(str(folder / model.weights.file), model.weights.url, model.weights.sha256)
+        try:
+            Path(staged).resolve().relative_to(folder.resolve())
+        except (OSError, ValueError):
+            raise NonRetryable(WEIGHTS_UNAVAILABLE) from None
+        return staged
+    except DownloadRefused as exc:
+        print(f"[training {request.get('run_id')}] base weights: {exc}", flush=True)
+        raise NonRetryable(WEIGHTS_UNAVAILABLE) from exc
+    except DownloadTransportError as exc:
+        # The fetch itself failed (network, server): not NonRetryable, so the run is tried again later.
+        print(f"[training {request.get('run_id')}] base weights: {exc}", flush=True)
+        raise RuntimeError("The base weights could not be downloaded.") from exc
+
+
+WEIGHTS_UNAVAILABLE = "The base weights for this model are not available or did not match their checksum."
+
+
+def _prepare_external_request(request: dict, plan, contract, staged, scratch_dir: Path, ctx: RunContext) -> dict:
+    """Cut the view's images and build the reduced request an external runner gets: local paths only."""
+    from cvf_core.domain.dataset_views import materialize_view_images
+    from cvf_core.domain.training_prep import dataset_class_names
+
+    video = (request.get("source_video") or {}).get("local_path")
+    if not video:
+        raise NonRetryable("The run has no source video to cut the images from.")
+
+    def progress(done: int, total: int) -> None:
+        ctx.report("preparing", 5.0 + 4.0 * done / max(total, 1))
+        ctx.check_cancel()
+
+    materialize_view_images(plan.layout, staged.data_dir, Path(video), progress)
+    try:
+        parameters = validate_parameters(
+            contract, plan.family, resolve_parameters(contract, plan.family, None, request.get("parameters"))[0]
+        )
+        names = dataset_class_names(staged.version_dir)
+        return external_request(
+            run_id=str(request["run_id"]),
+            family=plan.family,
+            task=plan.task,
+            layout=plan.layout,
+            local_data_dir=str(staged.data_dir),
+            local_model_dir=str(request["local_model_dir"]),
+            images="ready",
+            parameters=parameters,
+            class_names=[names[key] for key in sorted(names)],
+            base_weights=request.get("base_weights"),
+        )
+    except ValueError as exc:
+        print(f"[training {request['run_id']}] the request is not valid: {exc}", flush=True)
+        raise NonRetryable("The training settings for this run are not valid.") from exc
 
 
 NO_LABELS = (
     "The dataset has no usable labels after review overrides - every annotated frame was excluded or "
     "had all of its objects deleted. Restore frames in Review before training."
 )
+NO_OUTLINES = (
+    "None of the frames could be used for outlines: their masks and boxes do not agree. "
+    "Check the objects in Review, or train a detection model instead."
+)
+NO_MASKS = "This model needs the version's masks, and the run does not carry them."
+NEEDS_VERSION = "This model needs a published dataset version. Publish one and start the run again."
 
 
-def prepare_training_data(request: dict, scratch_dir: Path, ctx: RunContext) -> tuple[Path, int]:
+@dataclass(frozen=True)
+class StagedView:
+    """A dataset view built on this machine: where it is, what core says about it, and the version it came from."""
+
+    data_dir: Path
+    summary: object  # core's ViewSummary
+    version_dir: Path
+
+
+def prepare_training_data(request: dict, scratch_dir: Path, ctx: RunContext, layout: str = DEFAULT_LAYOUT) -> tuple[Path, int]:
     """Build the training data from the published version: its final labels, its classes and its own split.
 
     Returns the prepared directory and the number of label files. Raises :class:`NonRetryable` when the version
     has no labels. (Runs queued before versions existed carry no ``version_prefix``; they train on the draft, as before.)
     """
+    staged = stage_training_view(request, scratch_dir, ctx, layout)
+    return staged.data_dir, staged.summary.label_files
+
+
+def stage_training_view(request: dict, scratch_dir: Path, ctx: RunContext, layout: str = DEFAULT_LAYOUT) -> StagedView:
+    """Stage what ``layout`` consumes from the published version, then have core build the view from it.
+
+    Labels are always staged, ``masks/`` only when the layout needs them and the request carries ``dataset_masks``
+    (the workload grant opens that folder only then).
+    """
     from cvf_core.blob import StagingArea
-    from cvf_core.domain import training_prep
+    from cvf_core.domain.dataset_views import build_view, layout_needs
     from cvf_core.settings import load_worker_settings
 
     settings = load_worker_settings()
     if not request.get("version_prefix"):
+        if layout != DEFAULT_LAYOUT:
+            raise NonRetryable(NEEDS_VERSION)
         return _prepare_from_draft(request, scratch_dir, ctx, settings)
+    needs = layout_needs(layout)
+    # The workload grant opens masks/ only when the request holds dataset_masks as text; ask for the same here.
+    if "masks" in needs and not isinstance(request.get("dataset_masks"), str):
+        raise NonRetryable(NO_MASKS)
     container = request.get("version_container") or settings.blob.dataset_version_container
     version_dir = scratch_dir / "version"
-    staged = StagingArea(legacy_blob_client(), settings).stage_prefix(
-        container, str(request["version_prefix"]), version_dir,
-        include=lambda relative: relative in ("objects.json", "split.json") or relative.startswith("labels/"),
-    )
+    client = legacy_blob_client()
+    prefix = str(request["version_prefix"])
+    # The version is read the way the workload declaration grants it: the files by name and the labels (and masks)
+    # folders as listings, never the whole prefix (a run on a user's machine may not list it).
+    staging = StagingArea(client, settings)
+    staged = staging.stage_prefix(container, f"{prefix}labels/", version_dir / "labels")
+    if "masks" in needs:
+        staging.stage_prefix(container, f"{prefix}masks/", version_dir / "masks")
+    version_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("objects.json", "split.json"):
+        if client.get_size(container, f"{prefix}{name}") is not None:
+            client.download(container, f"{prefix}{name}", version_dir / name)
+            staged += 1
     if staged == 0:
         raise NonRetryable("The version has no files to train on.")
+    if layout in FRAME_SIZE_LAYOUTS:
+        _write_frame_manifest(version_dir, request)
     ctx.report("preparing", 3.0)
     ctx.check_cancel()
     data_dir = scratch_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
-    label_count = training_prep.copy_version_labels(version_dir, data_dir)
-    if label_count == 0:
-        raise NonRetryable(NO_LABELS)
-    training_prep.write_training_data_yaml(data_dir, version_dir)
+    try:
+        summary = build_view(layout, version_dir, data_dir)
+    except ValueError as exc:
+        raise NonRetryable(NO_OUTLINES if "left out" in str(exc) else str(exc)) from exc
+    if summary.label_files == 0:
+        raise NonRetryable(NO_OUTLINES if summary.left_out else NO_LABELS)
+    note = outline_summary_message(summary)
+    if note and layout == "yolo-polygons":
+        ctx.emit({"scope": "training", "type": "log", "level": "info", "event": "training.prepared", "message": note, "data": {"note": note}})
     ctx.report("preparing", 5.0)
-    return data_dir, label_count
+    return StagedView(data_dir, summary, version_dir)
 
 
-def _prepare_from_draft(request: dict, scratch_dir: Path, ctx: RunContext, settings) -> tuple[Path, int]:
+_LEFT_OUT_REASONS = {
+    "unusable-mask": "a mask could not be traced to an outline",
+    "box-without-outline": "a corrected box has no matching outline",
+    "missing-mask": "the number of masks and boxes differs",
+}
+
+
+def outline_summary_message(summary) -> str:
+    """The one log line about the outlines made from masks: how many, how well they match, what was left out."""
+    if summary.mean_iou is None:
+        text = "Outlines made from 0 masks."
+    else:
+        text = (
+            f"Outlines made from {summary.instances:,} masks; "
+            f"they match the masks at {round(summary.mean_iou * 100)}% on average."
+        )
+    total = sum(summary.left_out.values())
+    if total:
+        reasons = [(_LEFT_OUT_REASONS.get(name, name), count) for name, count in sorted(summary.left_out.items())]
+        frames = "1 frame" if total == 1 else f"{total} frames"
+        if len(reasons) == 1:
+            text += f" {frames} left out because {reasons[0][0]}."
+        else:
+            text += f" {frames} left out: " + ", ".join(f"{count} because {reason}" for reason, count in reasons) + "."
+    return text
+
+
+def _write_frame_manifest(version_dir: Path, request: dict) -> None:
+    """Write the ``manifest.json`` the polygon and COCO views read the frame size from, measured on the source video."""
+    video = (request.get("source_video") or {}).get("local_path")
+    if not video:
+        raise NonRetryable("The run has no source video to measure the frames of.")
+    import cv2
+
+    capture = cv2.VideoCapture(str(video))
+    try:
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    finally:
+        capture.release()
+    if width <= 0 or height <= 0:
+        raise NonRetryable("The source video could not be read.")
+    (version_dir / "manifest.json").write_text(json.dumps({"frame": {"width": width, "height": height}}), encoding="utf-8")
+
+
+def _prepare_from_draft(request: dict, scratch_dir: Path, ctx: RunContext, settings) -> StagedView:
     from cvf_core.blob import StagingArea, keys
     from cvf_core.domain import training_prep
+    from cvf_core.domain.dataset_views import ViewSummary
 
     container = request.get("dataset_container") or settings.blob.dataset_container
     dataset_dir = scratch_dir / "dataset"
@@ -160,7 +625,221 @@ def _prepare_from_draft(request: dict, scratch_dir: Path, ctx: RunContext, setti
         raise NonRetryable(NO_LABELS)
     training_prep.write_training_data_yaml(data_dir, dataset_dir)
     ctx.report("preparing", 5.0)
-    return data_dir, label_count
+    return StagedView(data_dir, ViewSummary(label_count, 0, None, None, {}), dataset_dir)
+
+
+def _fetch_source_video(request: dict, scratch_dir: Path, run_id: str) -> None:
+    """Download the source video, pinned to the version the media check validated, for the training process to cut frames from."""
+    source_video = request.get("source_video")
+    if not source_video:
+        return
+    from cvf_core.blob.client import BlobModifiedError
+
+    target = scratch_dir / "source-video-file"
+    try:
+        legacy_blob_client().download(
+            str(source_video["container"]), str(source_video["key"]), target, etag=source_video.get("etag") or None,
+        )
+    except BlobModifiedError as exc:
+        raise NonRetryable(classify_training_error("The source video changed after it was checked (video.modified).")) from exc
+    request["source_video"] = {**source_video, "local_path": str(target)}
+
+
+MAX_EXTERNAL_WEIGHTS_BYTES = 1024 ** 3
+_ZIP_MAGIC = b"PK\x03\x04"
+
+
+# What a torch.save checkpoint of tensors, plain dicts and lists may name: nothing else is imported when it is loaded.
+_ALLOWED_GLOBALS = {
+    ("collections", "OrderedDict"), ("torch._utils", "_rebuild_tensor_v2"), ("torch._utils", "_rebuild_parameter"),
+    ("torch", "Size"), ("torch", "device"),
+}
+_STORAGE = re.compile(r"torch\.(Float|Double|Half|BFloat16|Long|Int|Short|Char|Byte|Bool|Complex(Float|Double))Storage")
+
+
+def _unsafe_pickle(path: Path) -> str | None:
+    """None when every pickle in the zip names only the globals a tensor checkpoint needs; otherwise the reason (what ``weights_only`` would refuse)."""
+    import pickletools
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as archive:
+            members = [m for m in archive.infolist() if m.filename.endswith(".pkl")]
+            if not members or sum(m.file_size for m in members) > 64 * 1024 * 1024:
+                return "the weights file holds no checkpoint, or its index is too large"
+            for member in members:
+                strings: list[str] = []
+                for opcode, argument, _ in pickletools.genops(archive.read(member)):
+                    if opcode.name in ("SHORT_BINUNICODE", "BINUNICODE", "UNICODE", "BINUNICODE8"):
+                        strings.append(str(argument))
+                        continue
+                    elif opcode.name == "STACK_GLOBAL":
+                        module, name = strings[-2:] if len(strings) >= 2 else ("", "")
+                    elif opcode.name in ("GLOBAL", "INST"):
+                        module, _, name = str(argument).replace(" ", ".").rpartition(".")
+                    elif opcode.name in ("OBJ", "BUILD", "NEWOBJ", "NEWOBJ_EX", "EXT1", "EXT2", "EXT4"):
+                        if opcode.name.startswith("EXT"):
+                            return "the weights file names an extension object"
+                        continue
+                    else:
+                        continue
+                    if (module, name) not in _ALLOWED_GLOBALS and not _STORAGE.fullmatch(f"{module}.{name}"):
+                        return "the weights file would run code when loaded"
+    except (OSError, ValueError, zipfile.BadZipFile, IndexError, MemoryError):
+        return "the weights file is not a readable checkpoint"
+    return None
+
+
+def _check_external_weights(path, run_id: str) -> None:
+    """An external runner's weights file is third-party output that users download: a zip archive (what ``torch.save`` writes) of at most 1 GiB."""
+    reason = None
+    try:
+        if path is None or not Path(path).is_file():
+            reason = "there is no weights file"
+        elif Path(path).stat().st_size > MAX_EXTERNAL_WEIGHTS_BYTES:
+            reason = "the weights file is larger than 1 GiB"
+        else:
+            with open(path, "rb") as stream:
+                if stream.read(4) != _ZIP_MAGIC:
+                    reason = "the weights file is not a zip archive"
+            if reason is None:
+                reason = _unsafe_pickle(Path(path))
+    except OSError:
+        reason = "the weights file cannot be read"
+    if reason:
+        print(f"[training {run_id}] runner output refused: {reason}", flush=True)
+        raise NonRetryable(RESULT_MISMATCH)
+
+
+def _publish_weights(request: dict, run_id: str, result: dict, out_dir: Path | None = None) -> Path | None:
+    """Upload the best weights the training process left behind, to the key the run id dictates.
+
+    With ``out_dir`` (the run's output folder) the file must be a regular file inside it, whatever runner wrote the path.
+    Returns the path that was uploaded (the package hashes exactly that file), or None when no weights were handed over.
+    """
+    from cvf_core.blob import StagingArea, keys
+    from cvf_core.settings import load_worker_settings
+
+    weights = result.get("bestWeightsFile")
+    if not weights:
+        return None  # an older training process published them itself
+    path = Path(str(weights))
+    if out_dir is not None:
+        if path.is_symlink():
+            raise NonRetryable(RESULT_MISMATCH)
+        try:
+            path.resolve().relative_to(out_dir.resolve())
+        except (OSError, ValueError):
+            raise NonRetryable(RESULT_MISMATCH) from None
+        if not path.is_file():
+            raise NonRetryable(RESULT_MISMATCH)
+    artifact_key = keys.training_key(run_id, "models/best.pt")
+    container = str(request.get("artifact_container") or request.get("data_container") or "")
+    if request.get("artifact_key") != artifact_key or not container:
+        raise NonRetryable(RESULT_MISMATCH)
+    StagingArea(legacy_blob_client(), load_worker_settings()).publish_file(container, artifact_key, path)
+    return path
+
+
+PACKAGE_FAILED = "The trained model could not be saved with its details, so the run failed. Start it again."
+# Each small package upload is tried this many times; the pauses between tries (a run can hold hours of training).
+PACKAGE_UPLOAD_TRIES = 3
+PACKAGE_RETRY_SECONDS = (1.0, 3.0)
+PACKAGE_WEIGHTS_BLOB = "models/best.pt"
+
+
+def _upload_package_file(client, container: str, key: str, source: Path | bytes, content_type: str) -> None:
+    """Upload one small file of the package, trying again after a short pause; the last failure is raised."""
+    for attempt in range(PACKAGE_UPLOAD_TRIES):
+        try:
+            if isinstance(source, bytes):
+                client.upload_stream(io.BytesIO(source), container, key, content_type=content_type, size_hint=len(source))
+            else:
+                with source.open("rb") as stream:
+                    client.upload_stream(stream, container, key, content_type=content_type, size_hint=source.stat().st_size)
+            return
+        except Exception:  # noqa: BLE001 - tried again, then the caller fails the run with a fixed message
+            if attempt + 1 >= PACKAGE_UPLOAD_TRIES:
+                raise
+            time.sleep(PACKAGE_RETRY_SECONDS[min(attempt, len(PACKAGE_RETRY_SECONDS) - 1)])
+
+
+def _package_metrics(contract, family_id: str, result) -> dict[str, float]:
+    """The result's metrics the contract names for the family: finite numbers, at most MAX_METRICS of them."""
+    allowed = set(contract.metric_ids_for(family_id))
+    found = getattr(result, "metrics", None) or {}
+    kept: dict[str, float] = {}
+    for key, value in found.items():
+        if key in allowed and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and abs(value) < 2**53:
+            kept[key] = float(value)
+        if len(kept) >= MAX_METRICS:
+            break
+    return kept
+
+
+def _publish_package(request: dict, run_id: str, plan, contract, staged, weights_path: Path | None, result, scratch_dir: Path) -> None:
+    """Write the run's model package: its licence files, then ``model.json`` last. A failure fails the run.
+
+    Everything in the document comes from this worker's side (the plan, the request, the staged version and the bytes
+    uploaded as weights); nothing the runner wrote except those weights is read, and any ``model.json`` or ``licence.json`` it
+    left behind is ignored. Nothing is written when no weights were handed over or the run has no dataset version.
+    """
+    if weights_path is None:
+        return
+    if not request.get("version_id"):
+        print(f"[training {run_id}] no model package: the run has no dataset version", flush=True)
+        return
+    from cvf_core.blob import keys
+    from cvf_core.domain.catalog import load_catalog as core_catalog
+    from cvf_core.domain.licences import licence_files
+    from cvf_core.domain.training_prep import dataset_class_names
+
+    staging = Path(tempfile.mkdtemp(dir=scratch_dir, prefix="package-"))
+    try:
+        container = str(request.get("artifact_container") or request.get("data_container") or "")
+        if not container:
+            raise ValueError("no container")
+        client = legacy_blob_client()
+        artifact = contract.family(plan.family).artifact
+        parameters = validate_parameters(
+            contract, plan.family, resolve_parameters(contract, plan.family, None, request.get("parameters"))[0]
+        )
+        size, digest = sha256_file(weights_path)
+        files = [FileEntry(f"weights/{artifact.weights_file}", PACKAGE_WEIGHTS_BLOB, size, digest, "weights")]
+        # A model this worker's catalogue does not know gets no licence entries (the API regenerates the licence anyway);
+        # any other failure of the licence files (a text that is not bundled) fails the run.
+        known = core_catalog().training_model(str(request["modelId"])) is not None
+        documents = licence_files(str(request["modelId"]), run_id) if known else {}
+        for name, data in documents.items():
+            target = staging / name
+            target.write_bytes(data)
+            file_size, file_digest = sha256_file(target)
+            rel = f"licence/{name}"
+            files.append(FileEntry(rel, PACKAGE_DIR + rel, file_size, file_digest, "licence"))
+            kind = "application/json" if name.endswith(".json") else "text/plain; charset=utf-8"
+            _upload_package_file(client, container, keys.package_key(run_id, rel), target, kind)
+        manifest = build_manifest(
+            run_id=run_id,
+            base_model=str(request["modelId"]),
+            family=plan.family,
+            task=plan.task,
+            weights_file=artifact.weights_file,
+            weights_format=artifact.format,
+            class_names=model_class_names(dataset_class_names(staged.version_dir)),
+            input_size=parameters["imageSize"],
+            metrics=_package_metrics(contract, plan.family, result),
+            job_id=str(request["dataset_job_id"]),
+            version_id=str(request["version_id"]),
+            files=files,
+            created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        body = json.dumps(manifest).encode("utf-8")
+        _upload_package_file(client, container, keys.package_key(run_id, MANIFEST_FILE), body, "application/json")
+    except Exception as exc:  # noqa: BLE001 - the run id and the class only: a storage error's text can carry a URL
+        print(f"[training {run_id}] the model package could not be written: {type(exc).__name__}", flush=True)
+        raise NonRetryable(PACKAGE_FAILED) from None
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def legacy_blob_client():
@@ -169,50 +848,245 @@ def legacy_blob_client():
     return tracking_service._blob_client()
 
 
-def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent) -> float:
-    """Forward new log lines to NATS, collect epoch metrics, report progress."""
-    legacy._tail_training_log(run_id, log_file, tenant_id, tail_state)
-    # Re-read the structured records once more for progress/metrics. The tail
-    # helper advances its own offset, so track a separate one here.
-    offset = tail_state.setdefault("report_offset", 0)
+def _publish_results(request: dict, run_id: str, out_dir: Path) -> list[str]:
+    """Upload the result documents the training process listed in its manifest; return the types uploaded.
+
+    The manifest and the documents are data from the training process (on a user's machine, from anyone):
+    each file is read from ``out_dir`` only, checked by core's ``parse_result_document`` and written to the
+    key the run id and the type dictate. The images the sample predictions list are uploaded before their document.
+    A document that fails any step is logged and left out; the run, whose weights are already published, is not
+    failed by it.
+    """
+    from cvf_core.blob import StagingArea, keys
+    from cvf_core.settings import load_worker_settings
+
+    uploaded: list[str] = []
     try:
-        with log_file.open("r", encoding="utf-8") as stream:
-            stream.seek(offset)
-            for raw in stream:
-                if not raw.endswith("\n"):
+        container = str(request.get("artifact_container") or request.get("data_container") or "")
+        if not container:
+            return []
+        # Core reads the manifest (bounded, never through a link) and decides which entries may be used at all: a listed
+        # type, once, with a file inside the folder. The checks below add the ones this handler cares about.
+        entries = parse_manifest(out_dir / RESULTS_MANIFEST, out_dir)
+        root = out_dir.resolve()
+        links = {child.resolve() for child in out_dir.iterdir() if child.is_symlink()}
+        contract = load_training_contract()
+        staging = StagingArea(legacy_blob_client(), load_worker_settings())
+        for entry in entries:
+            doc_type = entry.type
+            path = entry.file
+            try:
+                if path.parent != root or path in links:
+                    raise ValueError("the document is not a plain file of the output folder")
+                if not path.is_file() or path.stat().st_size > MAX_DOCUMENT_BYTES:
+                    raise ValueError("the document is missing or too large")
+                document = parse_result_document(contract, doc_type, path.read_bytes())
+                if document is None:
+                    raise ValueError("the document does not fit its type")
+                if doc_type == SAMPLE_PREDICTIONS:
+                    _publish_predictions(staging, container, run_id, out_dir, document)
+                staging.publish_file(container, keys.training_results_key(run_id, doc_type), path)
+            except Exception as exc:  # noqa: BLE001 - a result document never fails a run whose weights are published
+                print(f"[training {run_id}] result document {str(doc_type)[:40]!r} left out: {type(exc).__name__}", flush=True)
+                continue
+            uploaded.append(doc_type)
+    except Exception as exc:  # noqa: BLE001 - a result document never fails a run whose weights are published
+        print(f"[training {run_id}] result documents left out: {type(exc).__name__}", flush=True)
+    return uploaded
+
+
+def _publish_predictions(staging, container: str, run_id: str, out_dir: Path, document: dict) -> None:
+    """Upload the images a parsed sample-predictions document lists, or none of them if any is not acceptable.
+
+    Each must be a regular JPEG file within the size cap, inside ``out_dir/predictions`` itself (no link leads
+    elsewhere); its key comes from the run id and its number.
+    """
+    from cvf_core.blob import keys
+
+    folder = out_dir.resolve() / predictions.FOLDER
+    images: list[tuple[str, Path]] = []
+    for item in document["items"]:
+        path = out_dir / predictions.FOLDER / item["file"]
+        if path.is_symlink() or path.resolve() != folder / item["file"] or not path.is_file():
+            raise ValueError("a prediction image is missing or is a link")
+        if path.stat().st_size > MAX_PREDICTION_BYTES:
+            raise ValueError("a prediction image is too large")
+        with path.open("rb") as stream:
+            if stream.read(len(JPEG_SIGNATURE)) != JPEG_SIGNATURE:
+                raise ValueError("a prediction image is not a JPEG")
+        images.append((keys.training_prediction_key(run_id, item["index"]), path))
+    for key, path in images:
+        staging.publish_file(container, key, path)
+
+
+def _live_points(metrics: list[dict]) -> list[dict]:
+    """The points a heartbeat carries: as many as fit in ``LIVE_POINTS_BYTES``, at most ``LIVE_POINTS``, each in the shortest form.
+
+    The API keeps heartbeat details only up to 24,000 bytes and the design budgets 15,000 for these points, so a
+    live point has 4 decimals and leaves out the legacy ``boxLoss`` (it repeats ``trainBoxLoss``, and the final
+    result still carries it). A family with more metrics per point (segmentation) gets fewer points; detection
+    keeps 80. The documents keep every epoch and every value.
+    """
+    short = [
+        {k: round(v, 4) if isinstance(v, float) else v for k, v in point.items() if k != LEGACY_BOX_LOSS}
+        for point in metrics
+    ]
+    limit = LIVE_POINTS
+    while True:
+        points = downsample(short, limit, min(20, limit // 2))
+        if limit <= 2 or len(json.dumps(points).encode("utf-8")) <= LIVE_POINTS_BYTES:
+            return points
+        limit = max(2, limit - max(1, limit // 10))
+
+
+# The most bytes of the events file read in one poll, so a runner (or a link it planted) cannot keep the loop busy.
+MAX_EVENT_BYTES_PER_POLL = 4 * 1024 * 1024
+
+
+def _open_events(log_file: Path):
+    """The events file as a binary stream, or None when it is not a plain file: never through a link, never a device or pipe."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(log_file, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode) or stat.S_ISLNK(os.lstat(log_file).st_mode):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _read_events(log_file: Path, state: dict) -> list[bytes]:
+    """The complete new lines of the events file, each at most ``MAX_EVENT_LINE_BYTES`` (longer ones are skipped, never held in memory).
+
+    Reads at most ``MAX_EVENT_BYTES_PER_POLL`` bytes per call and only from a plain file.
+    """
+    lines: list[bytes] = []
+    budget = MAX_EVENT_BYTES_PER_POLL
+    try:
+        stream = _open_events(log_file)
+        if stream is None:
+            return lines
+        with stream:
+            stream.seek(state.setdefault("report_offset", 0))
+            while len(lines) < MAX_EVENT_LINES_PER_POLL and budget > 0:
+                chunk = stream.readline(MAX_EVENT_LINE_BYTES + 2)
+                if not chunk:
                     break
-                offset += len(raw.encode("utf-8"))
-                try:
-                    record = json.loads(raw)
-                except json.JSONDecodeError:
+                budget -= len(chunk)
+                complete = chunk.endswith(b"\n")
+                if state.get("discarding"):
+                    state["report_offset"] += len(chunk)
+                    state["discarding"] = not complete
                     continue
-                value = record.get("percent")
-                if isinstance(value, (int, float)):
-                    percent = max(percent, float(value))
-                message = str(record.get("message", ""))
-                if record.get("curated") and _EPOCH_COMPLETED.search(message):
-                    point = _epoch_metrics(message)
-                    if point and (not metrics or metrics[-1]["epoch"] != point["epoch"]):
-                        metrics.append(point)
-                        del metrics[:-MAX_METRIC_POINTS]
-        tail_state["report_offset"] = offset
+                if complete:
+                    state["report_offset"] += len(chunk)
+                    lines.append(chunk)
+                elif len(chunk) > MAX_EVENT_LINE_BYTES:
+                    state["report_offset"] += len(chunk)  # a line that is too long: skip the rest of it
+                    state["discarding"] = True
+                else:
+                    break  # the runner is still writing this line
     except OSError:
         pass
-    ctx.report("training", min(percent, 99.0), details={"metrics": metrics})
+    return lines
+
+
+def _external_event(record: dict) -> tuple[str, str, dict] | None:
+    """What an external runner's line may publish: a progress tick or a plain log line, never a lifecycle event.
+
+    The Ultralytics runner's lines are mapped by their message (``training.started``, ``training.failed`` and so on);
+    for third-party code that would let any message pose as the worker's own lifecycle, so it gets two events only.
+    """
+    if not record.get("curated"):
+        return None
+    percent = record.get("percent")
+    if isinstance(percent, (int, float)):
+        return "info", "training.progress", {"percent": float(percent)}
+    if record.get("message"):
+        return "warning" if record.get("level") in ("warn", "warning", "error") else "info", "worker.output", {}
+    return None
+
+
+TRAINING_LINES = {
+    "training.started": "Training started.",
+    "training.progress": "Training in progress.",
+    "training.completed": "Training finished.",
+    "training.failed": "Training failed.",
+}
+
+
+def _with_timing(tail_state: dict, event: str, metadata: dict) -> dict:
+    """Add the time the run has taken and what is left, and mark a finished epoch as a line of its own."""
+    if event != "training.progress":
+        return metadata
+    started = tail_state.setdefault("started_at", time.monotonic())
+    elapsed = time.monotonic() - started
+    out = {**metadata, "stage": "training", "elapsed_seconds": round(elapsed)}
+    percent = metadata.get("percent")
+    if isinstance(percent, (int, float)) and 1.0 <= percent < 100.0:
+        out["eta_seconds"] = round(elapsed * (100.0 - percent) / percent)
+    epoch = metadata.get("epoch")
+    if isinstance(epoch, int) and epoch > tail_state.get("last_epoch", 0):
+        tail_state["last_epoch"] = epoch
+        out["milestone"] = True
+    return out
+
+
+def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent, metric_ids, external: bool = False) -> float:
+    """Forward new event lines to the live stream, collect each epoch's metrics, report progress.
+
+    Every line goes through core's ``parse_event_line``: a line that is too long, not an object or not a finite
+    number is ignored, and an epoch point keeps only the family's metric ids. For an external runner at most
+    ``MAX_EXTERNAL_EVENTS_PER_POLL`` events are published per poll and only progress and log events are mapped.
+    """
+    published = 0
+    for raw in _read_events(log_file, tail_state):
+        if ctx.cancelled:
+            break
+        record = parse_event_line(raw, metric_ids)
+        if record is None:
+            continue
+        mapped = _external_event(record) if external else legacy._map_training_line(record)
+        if mapped is not None and not (external and published >= MAX_EXTERNAL_EVENTS_PER_POLL):
+            level, event, metadata = mapped
+            tail_state["seq"] += 1
+            published += 1
+            # The runner's own text never reaches the user (it can hold paths and exception text): a fixed sentence
+            # per event goes out, with the numbers the screen renders.
+            metadata = _with_timing(tail_state, event, metadata)
+            legacy._publish_training_event(
+                run_id, level, event, TRAINING_LINES.get(event, ""), tenant_id=tenant_id, seq=tail_state["seq"], **metadata,
+            )
+        value = record.get("percent")
+        if isinstance(value, (int, float)):
+            percent = max(percent, float(value))
+        point = record.get("epochMetrics")
+        if point is not None and (not metrics or metrics[-1]["epoch"] < point["epoch"]):
+            metrics.append(point)
+            del metrics[:-MAX_EPOCH_POINTS]
+    ctx.report("training", min(percent, 99.0), details={"metrics": _live_points(metrics)})
     return percent
 
 
-def _epoch_metrics(message: str) -> dict | None:
-    # Same parser as the API (the chart shape is unchanged), without importing
-    # the API's services package.
-    return parse_epoch_metrics(message)
+def _completed(result_file: Path, out_dir: Path) -> bool:
+    """Whether the runner has written a completed result (read through core: bounded, an object, never through a link)."""
+    parsed = parse_result(result_file, out_dir)
+    return parsed is not None and parsed.status == "completed"
 
 
-def _read_result(result_file: Path) -> dict:
-    try:
-        return json.loads(result_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+def _stop(process, graceful: bool = False) -> None:
+    """Stop a runner: a sandboxed one with everything it started; the Ultralytics one as it always was."""
+    if hasattr(process, "stop"):
+        process.stop()
+    elif graceful:
+        legacy._terminate_worker(process)
+    else:
+        _kill(process)
 
 
 def _kill(process: subprocess.Popen) -> None:
