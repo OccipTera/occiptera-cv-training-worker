@@ -34,6 +34,8 @@ def test_the_runner_comes_from_the_contract_family():
     assert (plan.task, plan.layout, plan.weights) == ("detect", "yolo-boxes", "framework")
     assert plan.runner is runners.RUNNERS["ultralytics"] is runner_for("ultralytics.detect")
     assert resolve_family(contract, "ultralytics.segment").layout == "yolo-polygons"
+    obb = resolve_family(contract, "ultralytics.obb")
+    assert (obb.task, obb.layout) == ("obb", "yolo-obb")
 
 
 def test_an_unknown_family_and_an_unregistered_runner_are_refused(monkeypatch):
@@ -170,6 +172,28 @@ def test_an_oversize_line_still_being_written_is_skipped_across_polls(tmp_path):
         stream.write(b"y" * 10 + b'"}\n{"epochMetrics": {"epoch": 1, "precision": 0.5}}\n')
     training_handler._consume_log(_ctx(), "train-x", log, None, state, metrics, 0.0, ("precision",))
     assert metrics == [{"epoch": 1, "precision": 0.5}]
+
+
+def _events(*points: dict) -> bytes:
+    return b"".join(json.dumps({"epochMetrics": point}).encode() + b"\n" for point in points)
+
+
+def test_an_obb_run_keeps_the_angle_losses_and_drops_other_families_metrics_and_non_finite_points(tmp_path):
+    contract = load_training_contract()
+    ids = training_handler._event_metric_ids(contract, "ultralytics.obb")
+    content = (
+        _events({"epoch": 1, "trainAngleLoss": 0.3, "valAngleLoss": 0.4, "trainSegLoss": 0.5, "maskMap50": 0.6})
+        + b'{"epochMetrics": {"epoch": 2, "trainAngleLoss": NaN, "valAngleLoss": Infinity, "map50": 0.7}}\n'
+    )
+    metrics, _, _ = _consume(tmp_path, content, ids)
+    # a point holding NaN or Infinity is refused whole, as for every family
+    assert metrics == [{"epoch": 1, "trainAngleLoss": 0.3, "valAngleLoss": 0.4}]
+
+
+def test_a_detect_run_drops_the_angle_metrics(tmp_path):
+    ids = training_handler._event_metric_ids(load_training_contract(), "ultralytics.detect")
+    metrics, _, _ = _consume(tmp_path, _events({"epoch": 1, "trainAngleLoss": 0.3, "valAngleLoss": 0.4, "map50": 0.7}), ids)
+    assert metrics == [{"epoch": 1, "map50": 0.7}]
 
 
 def test_the_legacy_box_loss_is_allowed_only_with_the_box_training_loss():

@@ -8,6 +8,7 @@ from collections.abc import Callable
 
 from training_worker.adapters.base import ExportUnsupported, TrainingAdapter
 from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
+from training_worker.adapters.ultralytics_obb import UltralyticsObbAdapter
 from training_worker.adapters.ultralytics_segment import UltralyticsSegmentAdapter
 
 __all__ = [
@@ -16,6 +17,7 @@ __all__ = [
     "ExportUnsupported",
     "TrainingAdapter",
     "UltralyticsDetectAdapter",
+    "UltralyticsObbAdapter",
     "UltralyticsSegmentAdapter",
     "adapter_for",
 ]
@@ -27,6 +29,7 @@ DEFAULT_FAMILY = "ultralytics.detect"
 ADAPTERS: dict[str, Callable[[], TrainingAdapter]] = {
     DEFAULT_FAMILY: UltralyticsDetectAdapter,
     "ultralytics.segment": UltralyticsSegmentAdapter,
+    "ultralytics.obb": UltralyticsObbAdapter,
 }
 
 

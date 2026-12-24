@@ -343,3 +343,125 @@ def test_the_segment_staging_reads_only_what_the_workload_grants(tmp_path, monke
 
     assert_offloadable(JobKind.TRAINING_RUN, handler, request, job_id=JOB, run_id="train-seg1")
     assert outcome["instances"] == 2
+
+
+# -- the oriented-box view ----------------------------------------------------
+
+
+def test_an_obb_request_stages_masks_and_builds_rotated_box_labels(seeded, tmp_path):
+    request = seeded(_version_files())
+
+    staged, ctx, scratch = _stage(request, tmp_path, "yolo-obb")
+
+    assert sorted(p.name for p in (scratch / "version" / "masks").glob("*.png")) == ["000000_obj1.png", "000001_obj1.png"]
+    rows = (staged.data_dir / "labels" / "000000.txt").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 1
+    numbers = rows[0].split()
+    assert numbers[0] == "0" and len(numbers) == 9  # a class id and the four corners
+    assert all(0.0 <= float(v) <= 1.0 for v in numbers[1:])
+    assert (staged.summary.label_files, staged.summary.instances, staged.summary.left_out) == (2, 2, {})
+    [message] = [e for e in ctx.events if e["message"].startswith("Rotated boxes")]
+    assert message["message"].startswith("Rotated boxes made from 2 masks; the objects fill ")
+    assert message["message"].endswith("% of an upright box).")
+    assert set(message["data"]) == {"maskCount", "boxFillPercent", "uprightFillPercent"}
+
+
+def test_an_obb_request_without_masks_is_refused(seeded, tmp_path):
+    request = seeded(_version_files())
+    del request["dataset_masks"]
+
+    with pytest.raises(NonRetryable) as caught:
+        _stage(request, tmp_path, "yolo-obb")
+
+    assert caught.value.safe_message == training_handler.NO_MASKS
+
+
+def test_an_obb_run_without_a_manifest_in_the_grant_measures_the_frame_size(tmp_path):
+    """Through core's offload kit: manifest.json is never read, the frame size comes from the source video."""
+    from test_offload_conformance import VERSION_CONTAINER
+
+    files = _version_files()
+    files["manifest.json"] = b"{}"  # outside the grant: reading it would be a scope violation
+    request = _request(VERSION_CONTAINER)
+    request["source_video"] = {"container": "source-videos", "key": "1001/clip.mp4", "etag": "x"}
+    clip = tmp_path / "clip.mp4"
+    _write_clip(clip)
+    outcome = {}
+
+    def handler(ctx, env):
+        store = env.blob._store
+        store.upload_bytes(clip.read_bytes(), "source-videos", "1001/clip.mp4")
+        for name, data in files.items():
+            store.upload_bytes(data, VERSION_CONTAINER, f"{PREFIX}{name}")
+        ctx.request["source_video"]["etag"] = store.get_properties("source-videos", "1001/clip.mp4")["etag"]
+        scratch = tmp_path / "kit-scratch"
+        scratch.mkdir(exist_ok=True)
+        training_handler._fetch_source_video(ctx.request, scratch, "train-seg1")
+        staged = training_handler.stage_training_view(ctx.request, scratch, ctx, "yolo-obb")
+        outcome["instances"] = staged.summary.instances
+        return {"modelPath": "blob://x/y"}
+
+    assert_offloadable(JobKind.TRAINING_RUN, handler, request, job_id=JOB, run_id="train-seg1")
+    assert outcome["instances"] == 2
+
+
+def test_the_obb_view_needs_the_frame_size_like_the_polygon_view():
+    assert "yolo-obb" in training_handler.FRAME_SIZE_LAYOUTS
+
+
+def _obb_summary(**extra):
+    fields = {
+        "label_files": 1, "instances": 1284, "mean_iou": None, "min_iou": None, "left_out": {},
+        "parts_dropped": 0, "multi_part": 0, "mean_fill": 0.912, "mean_upright_fill": 0.634,
+    }
+    fields.update(extra)
+    return SimpleNamespace(**fields)
+
+
+def test_the_obb_summary_lines_lead_with_the_fill_then_the_parts_and_the_left_out_frames():
+    summary = _obb_summary(left_out={"missing-mask": 2}, parts_dropped=12, multi_part=31)
+    assert training_handler.outline_summary_lines(summary, "yolo-obb") == [
+        (
+            "Rotated boxes made from 1,284 masks; the objects fill 91% of their box on average (63% of an upright box).",
+            {"maskCount": 1284, "boxFillPercent": 91, "uprightFillPercent": 63},
+        ),
+        ("12 masks had specks removed; 31 were in several pieces and were joined.", {"masksSpecked": 12, "masksMultiPart": 31}),
+        ("2 frames left out because the number of masks and boxes differs.", {"framesLeftOut": 2, "leftOutMissingMask": 2}),
+    ]
+
+
+@pytest.mark.parametrize("fill", [None, float("nan"), float("inf")])
+def test_an_obb_summary_with_a_fill_that_is_not_a_number_gives_the_count_line_only(fill):
+    for summary in (_obb_summary(mean_fill=fill), _obb_summary(mean_upright_fill=fill)):
+        assert _messages_for(summary) == ["Rotated boxes made from 1,284 masks."]
+
+
+def _messages_for(summary):
+    return [line for line, _ in training_handler.outline_summary_lines(summary, "yolo-obb")]
+
+
+def test_a_summary_without_the_fill_attributes_reads_as_the_count_line():
+    summary = SimpleNamespace(label_files=1, instances=3, mean_iou=None, min_iou=None, left_out={})
+    assert _messages_for(summary) == ["Rotated boxes made from 3 masks."]
+
+
+def test_a_contract_without_the_obb_family_refuses_an_obb_request_before_staging(monkeypatch):
+    from dataclasses import replace
+
+    from cvf_core.domain.training_contract import load_training_contract
+
+    contract = load_training_contract()
+    older = replace(contract, families=tuple(f for f in contract.families if f.id != "ultralytics.obb"))
+    monkeypatch.setattr(training_handler, "load_training_contract", lambda: older)
+
+    def staged(*args, **kwargs):
+        raise AssertionError("nothing is staged for a family the contract does not have")
+
+    monkeypatch.setattr(training_handler, "stage_training_view", staged)
+    monkeypatch.setattr(training_handler, "_stage_base_weights", staged)
+    request = {"run_id": "train-obb1", "family": "ultralytics.obb", "modelId": "yolo26n-obb"}
+
+    with pytest.raises(NonRetryable) as caught:
+        training_handler._run_training(_ctx(request))
+
+    assert caught.value.safe_message == training_handler.UNSUPPORTED_FAMILY

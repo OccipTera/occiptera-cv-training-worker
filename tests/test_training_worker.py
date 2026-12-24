@@ -1,14 +1,10 @@
 import json
 import sys
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from cvf_core.domain.catalog import load_catalog
-from cvf_core.domain.training_contract import load_training_contract
-from training_worker.adapters import ADAPTERS, UltralyticsDetectAdapter
 from training_worker.train_yolo import MODEL_NOT_AVAILABLE, _select_dataloader_workers, main
 
 
@@ -828,20 +824,7 @@ def test_a_request_without_a_model_id_keeps_the_default(tmp_path, monkeypatch, w
 
 
 def test_a_catalogue_id_ending_in_obb_loads_exactly_that_file(tmp_path, monkeypatch, worker_env):
-    """No suffix is added: the pinned core has no oriented-box family yet, so the catalogue and contract are fixtures."""
-    contract = load_training_contract()
-    detect = contract.family("ultralytics.detect")
-    with_obb = replace(contract, families=(*contract.families, replace(detect, id="ultralytics.obb", task="obb")))
-    catalog = load_catalog()
-    model = replace(catalog.training_models[0], id="yolo26n-obb", family="ultralytics.obb")
-    with_model = replace(catalog, training_models=(*catalog.training_models, model))
-
-    class ObbAdapter(UltralyticsDetectAdapter):
-        family = "ultralytics.obb"
-
-    monkeypatch.setitem(ADAPTERS, "ultralytics.obb", ObbAdapter)
-    monkeypatch.setattr("cvf_core.domain.training_contract.load_training_contract", lambda: with_obb)
-    monkeypatch.setattr("cvf_core.domain.catalog.load_catalog", lambda: with_model)
+    """No suffix is added: the shipped catalogue names yolo26n-obb and the shipped contract has the oriented-box family."""
     monkeypatch.delenv("OCCIPLAB_MODEL_DIR", raising=False)
     recorded, result, _, _ = _run_worker(tmp_path, monkeypatch, worker_env, _worker_request(
         worker_env, "train-obb-name", modelId="yolo26n-obb", family="ultralytics.obb", task="obb"
