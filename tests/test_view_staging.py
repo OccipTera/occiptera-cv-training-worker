@@ -265,6 +265,9 @@ def test_the_part_line_forms_and_a_summary_without_the_part_counts():
         "Outlines made from 0 masks.", "1 mask had specks removed; 1 was in several pieces and was joined.",
     ]
     assert training_handler.outline_summary_messages(summary()) == ["Outlines made from 0 masks."]
+    assert training_handler.outline_summary_messages(summary(parts_dropped=1200, multi_part=3100)) == [
+        "Outlines made from 0 masks.", "1,200 masks had specks removed; 3,100 were in several pieces and were joined.",
+    ]
 
 
 def test_a_view_that_cannot_be_built_fails_with_the_fixed_message(seeded, tmp_path, monkeypatch, capsys):

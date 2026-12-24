@@ -592,15 +592,15 @@ def outline_summary_messages(summary) -> list[str]:
     if dropped or multi:
         halves = []
         if dropped:
-            halves.append(f"{dropped} mask had specks removed" if dropped == 1 else f"{dropped} masks had specks removed")
+            halves.append("1 mask had specks removed" if dropped == 1 else f"{dropped:,} masks had specks removed")
         if multi:
             if dropped:
                 # The first half already named the masks: the second half reads "31 were in several pieces...".
-                halves.append(f"{multi} was in several pieces and was joined" if multi == 1 else f"{multi} were in several pieces and were joined")
+                halves.append("1 was in several pieces and was joined" if multi == 1 else f"{multi:,} were in several pieces and were joined")
             else:
                 halves.append(
-                    f"{multi} mask was in several pieces and was joined" if multi == 1
-                    else f"{multi} masks were in several pieces and were joined"
+                    "1 mask was in several pieces and was joined" if multi == 1
+                    else f"{multi:,} masks were in several pieces and were joined"
                 )
         lines.append("; ".join(halves) + ".")
     total = sum(summary.left_out.values())
