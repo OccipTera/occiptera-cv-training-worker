@@ -6,6 +6,7 @@ a training framework: the handler reads ``epochMetrics`` records and the ``resul
 """
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from test_offload_conformance import (
 
 from cvf_core.blob import keys
 from cvf_core.domain.training_contract import load_training_contract
+from cvf_core.domain.training_errors import TRAINING_FAILED
 from cvf_core.domain.training_results import (
     MAX_PREDICTION_BYTES,
     confusion_matrix_document,
@@ -33,6 +35,7 @@ from cvf_core.domain.training_results import (
 from cvf_core.queue.messages import JobKind
 from cvf_core.testing.offload import assert_offloadable
 from training_worker.handlers import training as training_handler
+from training_worker.train_yolo import MODEL_NOT_AVAILABLE
 
 
 def _point(epoch: int) -> dict:
@@ -429,3 +432,20 @@ def test_a_child_that_stalls_after_its_result_is_stopped_and_the_run_completes(m
     assert result["results"] == ["metrics-series"]
     assert set(stored) == {_key("metrics-series")}
     assert result["modelPath"] == f"blob://{TRAINING_CONTAINER}/{ARTIFACT_KEY}"
+
+
+@pytest.mark.parametrize(
+    ("child_error", "shown"),
+    [(MODEL_NOT_AVAILABLE, MODEL_NOT_AVAILABLE), (f"{MODEL_NOT_AVAILABLE} /opt/secret", TRAINING_FAILED)],
+    ids=["the-workers-refusal", "any-other-text"],
+)
+def test_only_the_workers_own_model_refusal_is_shown_as_it_is(monkeypatch, child_error, shown):
+    class Process(FakeTrainingProcess):
+        def __init__(self, args):
+            super().__init__(args)
+            self.returncode = 1
+            Path(args[-2]).write_text(json.dumps({"status": "failed", "error": child_error}), encoding="utf-8")
+
+    # The kit reports the message the handler failed the run with.
+    with pytest.raises(AssertionError, match=f"happy-path run: {re.escape(shown)}$"):
+        _run(monkeypatch, Process)

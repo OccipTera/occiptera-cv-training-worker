@@ -1,11 +1,15 @@
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from training_worker.train_yolo import _select_dataloader_workers, main
+from cvf_core.domain.catalog import load_catalog
+from cvf_core.domain.training_contract import load_training_contract
+from training_worker.adapters import ADAPTERS, UltralyticsDetectAdapter
+from training_worker.train_yolo import MODEL_NOT_AVAILABLE, _select_dataloader_workers, main
 
 
 class _Matrix:
@@ -22,13 +26,14 @@ class _Matrix:
         return self.rows
 
 
-def _run_worker(tmp_path, monkeypatch, worker_env, request, matrix=None, epochs_run=None):
+def _run_worker(tmp_path, monkeypatch, worker_env, request, matrix=None, epochs_run=None, extra_metrics=None):
     """Run the worker's main() over a fake torch/ultralytics and a request file.
 
     Returns ``(recorded, result, records, exit_code)``: what ``model.train`` received, the result
     payload, the log records and the ``SystemExit`` code (``None`` when main() returned).
     ``matrix`` is the confusion matrix the fake validator holds (none by default); ``epochs_run`` is how many epochs
-    the fake trains (None: one report of a 2-epoch run; a number: that many, then the final validation of best.pt reports once more, as Ultralytics does).
+    the fake trains (None: one report of a 2-epoch run; a number: that many, then the final validation of best.pt reports once more, as Ultralytics does);
+    ``extra_metrics`` are extra keys the fake trainer's metrics hold (none by default).
     ``recorded`` has no ``train_options`` when the run fails before training starts.
     """
     from cvf_core.blob import keys
@@ -84,6 +89,7 @@ def _run_worker(tmp_path, monkeypatch, worker_env, request, matrix=None, epochs_
                     "val/box_loss": 0.2,
                     "val/cls_loss": 0.3,
                     "val/dfl_loss": 0.4,
+                    **(extra_metrics or {}),
                 },
             )
             self.callbacks["on_train_start"](trainer)
@@ -403,7 +409,10 @@ def test_the_task_gate_accepts_segment_and_refuses_anything_else(
 ):
     """The runner accepts the segment task the handler sets for the segment family, and nothing else."""
     _, result, _, exit_code = _run_worker(
-        tmp_path / "segment", monkeypatch, worker_env, _worker_request(worker_env, "train-gate-segment", task="segment")
+        tmp_path / "segment", monkeypatch, worker_env,
+        _worker_request(
+            worker_env, "train-gate-segment", task="segment", family="ultralytics.segment", modelId="yolo26n-seg"
+        ),
     )
     assert result["status"] == "completed" and exit_code is None
 
@@ -578,6 +587,39 @@ def test_an_epoch_record_carries_the_neutral_metrics(tmp_path, monkeypatch, work
     assert any("Epoch 1/2 completed in" in r["message"] and "train box_loss 0.1230" in r["message"] for r in records)
 
 
+def test_a_segmentation_run_shows_the_mask_metrics_in_the_log_lines(tmp_path, monkeypatch, worker_env):
+    """The epoch and completion lines carry the mask entries; the result's metrics carry no mask key."""
+    _, result, records, exit_code = _run_worker(
+        tmp_path, monkeypatch, worker_env,
+        _worker_request(worker_env, "train-seg-mask-metrics", modelId="yolo26n-seg", family="ultralytics.segment", task="segment"),
+        extra_metrics={"metrics/mAP50-95(M)": 0.55, "metrics/mAP50(M)": 0.8},
+    )
+
+    assert result["status"] == "completed" and exit_code is None
+    messages = [record["message"] for record in records]
+    (epoch_line,) = [item for item in messages if "Epoch 1/2 completed in" in item]
+    # The mask entries sit directly after the box mAP50-95 entry, before the val losses.
+    assert "mAP50-95 0.5000, mask mAP50-95 0.5500, mask mAP50 0.8000, val box loss 0.2000" in epoch_line
+    (completion,) = [item for item in messages if item.startswith("Training completed.")]
+    assert "val_mAP50_95=0.5000, mask mAP50-95 0.5500, mask mAP50 0.8000)" in completion
+    # The result and the heartbeat contract are unchanged: no mask key in the result's metrics.
+    assert result["metrics"] == {"val_precision": 0.8, "val_recall": 0.7, "val_mAP50": 0.75, "val_mAP50_95": 0.5}
+
+
+def test_a_detection_run_never_shows_mask_entries_even_when_the_metrics_hold_them(tmp_path, monkeypatch, worker_env):
+    """The mask entries are for the segment task only: a detect run's lines stay as they are."""
+    _, result, records, _ = _run_worker(
+        tmp_path, monkeypatch, worker_env,
+        _worker_request(worker_env, "train-detect-mask-keys-held"),
+        extra_metrics={"metrics/mAP50-95(M)": 0.55, "metrics/mAP50(M)": 0.8},
+    )
+
+    assert result["status"] == "completed"
+    assert result["metrics"] == {"val_precision": 0.8, "val_recall": 0.7, "val_mAP50": 0.75, "val_mAP50_95": 0.5}
+    messages = [record["message"] for record in records]
+    assert not any("mask mAP50" in item for item in messages)
+
+
 def test_results_are_written_beside_the_weights(tmp_path, monkeypatch, worker_env):
     out_dir = tmp_path / "handed-over"
     matrix = _Matrix([[3.0, 1.0, 0.0], [0.0, 4.0, 2.0], [1.0, 0.0, 0.0]])
@@ -719,3 +761,92 @@ def test_a_full_disk_after_the_result_is_written_leaves_the_run_complete(tmp_pat
     _, result, records, exit_code = _run_worker(tmp_path, monkeypatch, worker_env, request)
 
     assert result["status"] == "completed" and exit_code is None
+
+
+def _assert_refused_before_yolo(recorded, result, records, exit_code):
+    assert result["status"] == "failed" and exit_code == 1
+    assert result["error"] == MODEL_NOT_AVAILABLE
+    assert "weights" not in recorded  # YOLO was never constructed
+    assert any(r["level"] == "error" and MODEL_NOT_AVAILABLE in r["message"] for r in records)
+    assert not any("base model" in r["message"] for r in records)
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    ["../x", "/abs/x", "C:\\x", "https://h/x", "nope", "yolo26n.pt", "../yolo26n", "", None, ["yolo26n"]],
+)
+def test_a_model_the_catalogue_does_not_name_never_reaches_yolo(tmp_path, monkeypatch, worker_env, model_id):
+    _assert_refused_before_yolo(*_run_worker(
+        tmp_path, monkeypatch, worker_env, _worker_request(worker_env, "train-unknown-model", modelId=model_id)
+    ))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"modelId": "yolo26n-seg", "family": "ultralytics.detect"},
+        {"modelId": "yolo26n-seg"},
+        {"modelId": "yolo26n", "family": "ultralytics.segment", "task": "segment"},
+        {"modelId": "rfdetr-nano"},
+        {"modelId": "yolo26n-seg", "family": "ultralytics.segment", "task": "detect"},
+        {"modelId": "yolo26n", "task": "obb"},
+    ],
+    ids=["segment-model-as-detect", "segment-model-no-family", "detect-model-as-segment", "other-framework",
+         "task-not-the-familys", "detect-model-as-obb"],
+)
+def test_a_model_of_another_family_or_task_never_reaches_yolo(tmp_path, monkeypatch, worker_env, extra):
+    _assert_refused_before_yolo(*_run_worker(
+        tmp_path, monkeypatch, worker_env, _worker_request(worker_env, "train-wrong-family", **extra)
+    ))
+
+
+@pytest.mark.parametrize("model_folder", [False, True], ids=["image", "model-folder"])
+def test_a_segment_run_loads_the_catalogue_file(tmp_path, monkeypatch, worker_env, model_folder):
+    monkeypatch.delenv("OCCIPLAB_MODEL_DIR", raising=False)
+    monkeypatch.delenv("YOLO_CONFIG_DIR", raising=False)
+    folder = tmp_path / "models-on-this-machine"
+    if model_folder:
+        monkeypatch.setenv("OCCIPLAB_MODEL_DIR", str(folder))
+        monkeypatch.setenv("YOLO_CONFIG_DIR", str(tmp_path / "config"))
+    recorded, result, _, _ = _run_worker(tmp_path, monkeypatch, worker_env, _worker_request(
+        worker_env, "train-segment-name", modelId="yolo26n-seg", family="ultralytics.segment", task="segment"
+    ))
+
+    assert result["status"] == "completed"
+    expected = str(folder / "weights" / "yolo26n-seg.pt") if model_folder else "yolo26n-seg.pt"
+    assert (recorded["weights"], recorded["task"]) == (expected, "segment")
+
+
+def test_a_request_without_a_model_id_keeps_the_default(tmp_path, monkeypatch, worker_env):
+    monkeypatch.delenv("OCCIPLAB_MODEL_DIR", raising=False)
+    request = _worker_request(worker_env, "train-default-model")
+    del request["modelId"]
+    recorded, result, _, _ = _run_worker(tmp_path, monkeypatch, worker_env, request)
+
+    assert result["status"] == "completed"
+    assert recorded["weights"] == "yolov8n.pt"
+
+
+def test_a_catalogue_id_ending_in_obb_loads_exactly_that_file(tmp_path, monkeypatch, worker_env):
+    """No suffix is added: the pinned core has no oriented-box family yet, so the catalogue and contract are fixtures."""
+    contract = load_training_contract()
+    detect = contract.family("ultralytics.detect")
+    with_obb = replace(contract, families=(*contract.families, replace(detect, id="ultralytics.obb", task="obb")))
+    catalog = load_catalog()
+    model = replace(catalog.training_models[0], id="yolo26n-obb", family="ultralytics.obb")
+    with_model = replace(catalog, training_models=(*catalog.training_models, model))
+
+    class ObbAdapter(UltralyticsDetectAdapter):
+        family = "ultralytics.obb"
+
+    monkeypatch.setitem(ADAPTERS, "ultralytics.obb", ObbAdapter)
+    monkeypatch.setattr("cvf_core.domain.training_contract.load_training_contract", lambda: with_obb)
+    monkeypatch.setattr("cvf_core.domain.catalog.load_catalog", lambda: with_model)
+    monkeypatch.delenv("OCCIPLAB_MODEL_DIR", raising=False)
+    recorded, result, _, _ = _run_worker(tmp_path, monkeypatch, worker_env, _worker_request(
+        worker_env, "train-obb-name", modelId="yolo26n-obb", family="ultralytics.obb", task="obb"
+    ))
+
+    assert result["status"] == "completed"
+    assert (recorded["weights"], recorded["task"]) == ("yolo26n-obb.pt", "obb")
+

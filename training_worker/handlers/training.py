@@ -68,6 +68,7 @@ from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
 from training_worker import predictions, sandbox
 from training_worker import training_service as legacy
 from training_worker.runners import UnsupportedFamilyError, resolve_family
+from training_worker.train_yolo import MODEL_NOT_AVAILABLE
 
 KILL_GRACE_SECONDS = 15
 POLL_SECONDS = 1.0
@@ -276,6 +277,9 @@ def _run_training(ctx: RunContext) -> dict:
         # categorised message to the API.
         raw_error = (result.error if result is not None else None) or f"training worker exited with code {process.returncode}"
         print(f"[training {run_id}] failed: {raw_error}", flush=True)
+        # The worker's own fixed refusal reaches the user; core's categories do not know it.
+        if raw_error == MODEL_NOT_AVAILABLE:
+            raise NonRetryable(MODEL_NOT_AVAILABLE)
         raise NonRetryable(classify_training_error(raw_error))
 
 
@@ -481,6 +485,7 @@ NO_OUTLINES = (
     "None of the frames could be used for outlines: their masks and boxes do not agree. "
     "Check the objects in Review, or train a detection model instead."
 )
+VIEW_NOT_BUILT = "The dataset view could not be built from this version."
 NO_MASKS = "This model needs the version's masks, and the run does not carry them."
 NEEDS_VERSION = "This model needs a published dataset version. Publish one and start the run again."
 
@@ -549,41 +554,78 @@ def stage_training_view(request: dict, scratch_dir: Path, ctx: RunContext, layou
     try:
         summary = build_view(layout, version_dir, data_dir)
     except ValueError as exc:
-        raise NonRetryable(NO_OUTLINES if "left out" in str(exc) else str(exc)) from exc
+        if "left out" in str(exc):
+            raise NonRetryable(NO_OUTLINES) from exc
+        # The exception text may hold paths or internals: it goes to the worker log, never to the user.
+        print(f"[training {request.get('run_id')}] {exc}", flush=True)
+        raise NonRetryable(VIEW_NOT_BUILT) from exc
     if summary.label_files == 0:
         raise NonRetryable(NO_OUTLINES if summary.left_out else NO_LABELS)
-    note = outline_summary_message(summary)
-    if note and layout == "yolo-polygons":
-        ctx.emit({"scope": "training", "type": "log", "level": "info", "event": "training.prepared", "message": note, "data": {"note": note}})
+    if layout == "yolo-polygons":
+        for line, numbers in outline_summary_lines(summary):
+            ctx.emit({"scope": "training", "type": "log", "level": "info", "event": "training.prepared", "message": line, "data": numbers})
     ctx.report("preparing", 5.0)
     return StagedView(data_dir, summary, version_dir)
 
 
+# The reason core gives for a frame it left out -> the data key that counts it and the words for it.
 _LEFT_OUT_REASONS = {
-    "unusable-mask": "a mask could not be traced to an outline",
-    "box-without-outline": "a corrected box has no matching outline",
-    "missing-mask": "the number of masks and boxes differs",
+    "unusable-mask": ("leftOutUnusableMask", "a mask could not be traced to an outline"),
+    "box-without-outline": ("leftOutBoxWithoutOutline", "a corrected box has no matching outline"),
+    "missing-mask": ("leftOutMissingMask", "the number of masks and boxes differs"),
 }
 
 
-def outline_summary_message(summary) -> str:
-    """The one log line about the outlines made from masks: how many, how well they match, what was left out."""
-    if summary.mean_iou is None:
-        text = "Outlines made from 0 masks."
+def outline_summary_lines(summary) -> list[tuple[str, dict[str, int]]]:
+    """The log lines about the outlines made from masks: how many and how well they match, the mask part counts, what was left out.
+
+    Each line comes with its numbers: the API shows none of the text and writes the sentence itself from them.
+    """
+    lines: list[tuple[str, dict[str, int]]] = []
+    mean_iou = summary.mean_iou
+    if mean_iou is None or not math.isfinite(mean_iou):
+        lines.append((f"Outlines made from {summary.instances:,} masks.", {"maskCount": summary.instances}))
     else:
-        text = (
-            f"Outlines made from {summary.instances:,} masks; "
-            f"they match the masks at {round(summary.mean_iou * 100)}% on average."
-        )
+        percent = round(mean_iou * 100)
+        lines.append((
+            f"Outlines made from {summary.instances:,} masks; they match the masks at {percent}% on average.",
+            {"maskCount": summary.instances, "maskMatchPercent": percent},
+        ))
+    # The part counts exist only in newer core: read them without assuming the attribute is there.
+    dropped = getattr(summary, "parts_dropped", 0)
+    multi = getattr(summary, "multi_part", 0)
+    if dropped or multi:
+        halves = []
+        if dropped:
+            halves.append("1 mask had specks removed" if dropped == 1 else f"{dropped:,} masks had specks removed")
+        if multi:
+            if dropped:
+                # The first half already named the masks: the second half reads "31 were in several pieces...".
+                halves.append("1 was in several pieces and was joined" if multi == 1 else f"{multi:,} were in several pieces and were joined")
+            else:
+                halves.append(
+                    "1 mask was in several pieces and was joined" if multi == 1
+                    else f"{multi:,} masks were in several pieces and were joined"
+                )
+        lines.append(("; ".join(halves) + ".", {"masksSpecked": dropped, "masksMultiPart": multi}))
     total = sum(summary.left_out.values())
     if total:
-        reasons = [(_LEFT_OUT_REASONS.get(name, name), count) for name, count in sorted(summary.left_out.items())]
-        frames = "1 frame" if total == 1 else f"{total} frames"
+        # An unknown key is never shown as it is: its frames read "of another reason", after the known reasons.
+        reasons = [
+            (*_LEFT_OUT_REASONS[name], count)
+            for name, count in sorted(summary.left_out.items())
+            if name in _LEFT_OUT_REASONS
+        ]
+        unknown = sum(count for name, count in summary.left_out.items() if name not in _LEFT_OUT_REASONS)
+        if unknown:
+            reasons.append(("leftOutOtherReason", "of another reason", unknown))
+        frames = "1 frame" if total == 1 else f"{total:,} frames"
         if len(reasons) == 1:
-            text += f" {frames} left out because {reasons[0][0]}."
+            line = f"{frames} left out because {reasons[0][1]}."
         else:
-            text += f" {frames} left out: " + ", ".join(f"{count} because {reason}" for reason, count in reasons) + "."
-    return text
+            line = f"{frames} left out: " + ", ".join(f"{count:,} because {words}" for _, words, count in reasons) + "."
+        lines.append((line, {"framesLeftOut": total, **{key: count for key, _, count in reasons}}))
+    return lines
 
 
 def _write_frame_manifest(version_dir: Path, request: dict) -> None:
