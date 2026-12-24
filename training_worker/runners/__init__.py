@@ -111,6 +111,7 @@ def _export_runner(**kwargs) -> ExternalRunner | None:
     It has no ``site`` folder of its own and imports neither ``training_worker`` nor ``cvf_core``. Beside the run's data folder
     (granted by the sandbox policy) its read paths are ``sys.prefix``, ``sys.base_prefix`` and, when the runner's ``site-packages``
     is not under them (a connector: the role layer is not the interpreter's layer), that folder, where its libraries are.
+    (On Windows the sandbox grants the layers through the connector, not through ``read_paths``; there the list only decides that the runner registers.)
     """
     home = external_runner_home("export", with_site=False, **kwargs)
     if home is None:
