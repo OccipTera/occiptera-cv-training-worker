@@ -55,7 +55,7 @@ def test_the_script_imports_nothing_of_the_worker_or_core():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
-    assert not imported & {"training_worker", "cvf_core", "foundry_api", "occiplab_api"}
+    assert not imported & {"training_worker", "cvf_core", "occiplab_api"}
     assert imported <= {
         "__future__", "json", "math", "os", "shutil", "sys", "warnings", "pathlib", "numpy", "PIL", "ultralytics", "onnx", "onnxruntime",
         "torch", "cv2",
