@@ -371,7 +371,19 @@ def write_result(path: str, document: dict) -> None:
         json.dump(document, stream, allow_nan=False)
 
 
+def use_own_site_packages(script: Path | None = None) -> None:
+    """Put the ``site-packages`` folder this script is installed in behind the interpreter's own folders on ``sys.path``.
+
+    ``-I`` ignores ``PYTHONPATH``, and on a connector the libraries (Ultralytics, onnx) are in the role layer, not the interpreter's layer.
+    Only a folder named ``site-packages`` is added, and only when it is not already there.
+    """
+    folder = Path(__file__ if script is None else script).resolve().parents[2]
+    if folder.name == "site-packages" and str(folder) not in sys.path:
+        sys.path.append(str(folder))
+
+
 def main(argv: list[str]) -> int:
+    use_own_site_packages()
     if argv[1:] == ["--self-check"]:
         print(json.dumps(_versions()), flush=True)
         import cv2  # noqa: F401

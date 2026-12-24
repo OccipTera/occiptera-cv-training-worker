@@ -451,3 +451,85 @@ def test_an_onnx_with_one_initializer_changed_fails_the_parity(tmp_path):
     assert process.returncode == 0, process.stderr[-2000:]
     parity = json.loads((work / "result.json").read_text(encoding="utf-8"))["export"]["parity"]
     assert parity["passed"] is False
+
+
+# -- the runner's libraries on a connector (workspace #571) --------------------------------------------------------------------------
+# On a connector the interpreter's layer and the role layer (which holds Ultralytics, onnx and the runner) are different folders.
+
+
+def _connector_layout(tmp_path: Path):
+    base = tmp_path / "layers" / "base"
+    site_packages = tmp_path / "layers" / "role" / "site-packages"
+    home = site_packages / "cvf_runners" / "export"
+    home.mkdir(parents=True)
+    base.mkdir(parents=True)
+    script = home / "run_export.py"
+    script.write_text(SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+    return base, site_packages, home, script
+
+
+def test_the_runner_finds_the_libraries_of_its_own_site_packages_with_no_pythonpath(tmp_path):
+    _, site_packages, _, script = _connector_layout(tmp_path)
+    for name in ("onnx", "onnxruntime", "torch", "ultralytics"):
+        (site_packages / f"{name}.py").write_text('__version__ = "9.9.9"\n', encoding="utf-8")
+    for name in ("cv2", "numpy", "PIL"):
+        (site_packages / f"{name}.py").write_text("", encoding="utf-8")
+    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("PYTHON")}
+    # -S: the interpreter's own site-packages is not on the path, as the base layer's has none of the role layer's libraries
+    done = subprocess.run([sys.executable, "-I", "-S", str(script), "--self-check"], capture_output=True, text=True, env=environment, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["ultralytics"] == "9.9.9"
+
+
+def test_only_a_folder_named_site_packages_is_added_to_the_path_and_only_once(tmp_path, monkeypatch):
+    _, site_packages, _, script = _connector_layout(tmp_path)
+    monkeypatch.setattr(sys, "path", ["x"])
+    runner.use_own_site_packages(script)
+    runner.use_own_site_packages(script)
+    assert sys.path == ["x", str(site_packages.resolve())]  # behind the interpreter's folders, once
+    elsewhere = tmp_path / "other" / "cvf_runners" / "export"
+    elsewhere.mkdir(parents=True)
+    monkeypatch.setattr(sys, "path", ["x"])
+    runner.use_own_site_packages(elsewhere / "run_export.py")
+    assert sys.path == ["x"]
+
+
+def _registered(tmp_path, monkeypatch, base, home):
+    from training_worker import runners
+
+    monkeypatch.setattr(runners, "external_runner_home", lambda *a, **k: home.resolve())
+    monkeypatch.setattr(runners.tempfile, "gettempdir", lambda: str(tmp_path.parent / "no-such-temp-root"))
+    monkeypatch.setattr(sys, "prefix", str(base))
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    return runners
+
+
+def test_the_registered_command_reads_the_runners_site_packages_on_a_connector_but_not_in_the_image(tmp_path, monkeypatch):
+    base, site_packages, home, _ = _connector_layout(tmp_path)
+    runners = _registered(tmp_path, monkeypatch, base, home)
+    entry = runners._export_runner(prefix=str(base))
+    assert entry is not None and entry.argv[1] == "-I"
+    assert entry.read_paths == (str(base.resolve()), str(site_packages.resolve()))
+    # the image: the runner's site-packages is under the interpreter's prefix, so nothing is added
+    image = tmp_path / "venv"
+    image_home = image / "lib" / "site-packages" / "cvf_runners" / "export"
+    image_home.mkdir(parents=True)
+    runners = _registered(tmp_path, monkeypatch, image, image_home)
+    assert runners._export_runner(prefix=str(image)).read_paths == (str(image.resolve()),)
+
+
+@pytest.mark.parametrize("forbidden", ["temp", "home", "run_dir", "worker_code"])
+def test_a_connector_site_packages_that_holds_a_forbidden_folder_is_still_refused(tmp_path, monkeypatch, forbidden):
+    base, site_packages, home, _ = _connector_layout(tmp_path)
+    runners = _registered(tmp_path, monkeypatch, base, home)
+    assert runners._export_runner(prefix=str(base)) is not None
+    inside = site_packages / "inside"
+    if forbidden == "temp":
+        monkeypatch.setattr(runners.tempfile, "gettempdir", lambda: str(inside))
+    elif forbidden == "home":
+        monkeypatch.setattr(runners.Path, "home", staticmethod(lambda: inside))
+    elif forbidden == "run_dir":
+        monkeypatch.setenv("OCCIPLAB_RUN_DIR", str(inside))
+    else:
+        monkeypatch.setattr(runners, "_package_dir", lambda name: inside if name == "cvf_core" else None)
+    assert runners._export_runner(prefix=str(base)) is None
