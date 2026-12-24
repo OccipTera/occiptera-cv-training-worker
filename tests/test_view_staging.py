@@ -80,6 +80,10 @@ def _ctx(request):
     return ctx
 
 
+def _messages(summary):
+    return [line for line, _ in training_handler.outline_summary_lines(summary)]
+
+
 def _stage(request, tmp_path, layout):
     scratch = tmp_path / "scratch"
     scratch.mkdir(exist_ok=True)
@@ -166,11 +170,11 @@ def test_the_outline_messages_for_several_reasons_and_for_no_masks():
     from cvf_core.domain.dataset_views import ViewSummary
 
     several = ViewSummary(10, 1284, 0.971, 0.9, {"box-without-outline": 4, "unusable-mask": 2})
-    assert training_handler.outline_summary_messages(several) == [
+    assert _messages(several) == [
         "Outlines made from 1,284 masks; they match the masks at 97% on average.",
         "6 frames left out: 4 because a corrected box has no matching outline, 2 because a mask could not be traced to an outline.",
     ]
-    assert training_handler.outline_summary_messages(ViewSummary(0, 0, None, None, {})) == ["Outlines made from 0 masks."]
+    assert _messages(ViewSummary(0, 0, None, None, {})) == ["Outlines made from 0 masks."]
 
 
 def test_the_part_counts_form_their_own_line_between_the_match_line_and_the_left_out_line():
@@ -179,7 +183,7 @@ def test_the_part_counts_form_their_own_line_between_the_match_line_and_the_left
         label_files=2, instances=1284, mean_iou=0.97, min_iou=None,
         left_out={"box-without-outline": 6}, parts_dropped=12, multi_part=31,
     )
-    assert training_handler.outline_summary_messages(summary) == [
+    assert _messages(summary) == [
         "Outlines made from 1,284 masks; they match the masks at 97% on average.",
         "12 masks had specks removed; 31 were in several pieces and were joined.",
         "6 frames left out because a corrected box has no matching outline.",
@@ -206,7 +210,31 @@ def test_the_three_lines_arrive_as_three_prepared_events(seeded, tmp_path, monke
         "12 masks had specks removed; 31 were in several pieces and were joined.",
         "6 frames left out because a corrected box has no matching outline.",
     ]
-    assert all(e["data"] == {"note": e["message"]} for e in prepared)
+    assert [e["data"] for e in prepared] == [
+        {"maskCount": 1284, "maskMatchPercent": 97},
+        {"masksSpecked": 12, "masksMultiPart": 31},
+        {"framesLeftOut": 6, "leftOutBoxWithoutOutline": 6},
+    ]
+
+
+def test_the_numbers_of_every_left_out_reason_and_large_counts_with_separators():
+    summary = SimpleNamespace(
+        label_files=1, instances=3, mean_iou=None, min_iou=None, parts_dropped=0, multi_part=0,
+        left_out={"box-without-outline": 1200, "missing-mask": 2, "unusable-mask": 3, "<a>": 4, "<b>": 5},
+    )
+    lines = training_handler.outline_summary_lines(summary)
+    assert lines == [
+        ("Outlines made from 3 masks.", {"maskCount": 3}),
+        (
+            "1,214 frames left out: 1,200 because a corrected box has no matching outline, "
+            "2 because the number of masks and boxes differs, 3 because a mask could not be traced to an outline, "
+            "9 because of another reason.",
+            {
+                "framesLeftOut": 1214, "leftOutBoxWithoutOutline": 1200, "leftOutMissingMask": 2,
+                "leftOutUnusableMask": 3, "leftOutOtherReason": 9,
+            },
+        ),
+    ]
 
 
 def test_an_unknown_left_out_reason_reads_of_another_reason_and_the_key_never_appears():
@@ -215,7 +243,7 @@ def test_an_unknown_left_out_reason_reads_of_another_reason_and_the_key_never_ap
         label_files=1, instances=3, mean_iou=None, min_iou=None,
         left_out={"<script>": 2, "box-without-outline": 1}, parts_dropped=0, multi_part=0,
     )
-    lines = training_handler.outline_summary_messages(summary)
+    lines = _messages(summary)
     assert lines == [
         "Outlines made from 3 masks.",
         "3 frames left out: 1 because a corrected box has no matching outline, 2 because of another reason.",
@@ -226,7 +254,7 @@ def test_an_unknown_left_out_reason_reads_of_another_reason_and_the_key_never_ap
         label_files=1, instances=1, mean_iou=None, min_iou=None,
         left_out={"<script>": 1}, parts_dropped=0, multi_part=0,
     )
-    assert training_handler.outline_summary_messages(only_unknown) == [
+    assert _messages(only_unknown) == [
         "Outlines made from 1 masks.",
         "1 frame left out because of another reason.",
     ]
@@ -239,7 +267,7 @@ def test_a_mean_iou_that_is_not_a_number_does_not_raise():
             label_files=1, instances=1284, mean_iou=mean_iou, min_iou=None,
             left_out={}, parts_dropped=0, multi_part=0,
         )
-        assert training_handler.outline_summary_messages(summary) == ["Outlines made from 1,284 masks."]
+        assert _messages(summary) == ["Outlines made from 1,284 masks."]
 
 
 def test_the_part_line_forms_and_a_summary_without_the_part_counts():
@@ -249,23 +277,23 @@ def test_the_part_line_forms_and_a_summary_without_the_part_counts():
         fields.update(extra)
         return SimpleNamespace(**fields)
 
-    assert training_handler.outline_summary_messages(summary(parts_dropped=12)) == [
+    assert _messages(summary(parts_dropped=12)) == [
         "Outlines made from 0 masks.", "12 masks had specks removed.",
     ]
-    assert training_handler.outline_summary_messages(summary(multi_part=31)) == [
+    assert _messages(summary(multi_part=31)) == [
         "Outlines made from 0 masks.", "31 masks were in several pieces and were joined.",
     ]
-    assert training_handler.outline_summary_messages(summary(parts_dropped=1)) == [
+    assert _messages(summary(parts_dropped=1)) == [
         "Outlines made from 0 masks.", "1 mask had specks removed.",
     ]
-    assert training_handler.outline_summary_messages(summary(multi_part=1)) == [
+    assert _messages(summary(multi_part=1)) == [
         "Outlines made from 0 masks.", "1 mask was in several pieces and was joined.",
     ]
-    assert training_handler.outline_summary_messages(summary(parts_dropped=1, multi_part=1)) == [
+    assert _messages(summary(parts_dropped=1, multi_part=1)) == [
         "Outlines made from 0 masks.", "1 mask had specks removed; 1 was in several pieces and was joined.",
     ]
-    assert training_handler.outline_summary_messages(summary()) == ["Outlines made from 0 masks."]
-    assert training_handler.outline_summary_messages(summary(parts_dropped=1200, multi_part=3100)) == [
+    assert _messages(summary()) == ["Outlines made from 0 masks."]
+    assert _messages(summary(parts_dropped=1200, multi_part=3100)) == [
         "Outlines made from 0 masks.", "1,200 masks had specks removed; 3,100 were in several pieces and were joined.",
     ]
 
