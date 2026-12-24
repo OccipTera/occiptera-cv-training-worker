@@ -22,8 +22,8 @@ from test_offload_conformance import (
 )
 
 from cvf_core.blob import keys
-from cvf_core.domain.training_errors import TRAINING_FAILED
 from cvf_core.domain.training_contract import load_training_contract
+from cvf_core.domain.training_errors import TRAINING_FAILED
 from cvf_core.domain.training_results import (
     MAX_PREDICTION_BYTES,
     confusion_matrix_document,
