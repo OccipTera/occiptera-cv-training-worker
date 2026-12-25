@@ -1,6 +1,7 @@
 """The restricted reader of a runner's weights index: what a tensor checkpoint names passes, everything else is refused."""
 
 import copyreg
+import os
 import pickle
 import warnings
 import zipfile
@@ -91,6 +92,62 @@ def _duplicate(path, plain: bytes):
         archive.writestr("a/data.pkl", plain)
         archive.writestr("a/data.pkl", plain)
     return path
+
+
+@pytest.mark.parametrize("order", ["benign-first", "variant-first"])
+def test_a_case_variant_of_the_index_is_refused_in_either_order(tmp_path, order):
+    plain = pickle.dumps({"a": 1}, protocol=2)
+    evil = b"cos\nsystem\n(S'echo pwned'\ntR."
+    members = [("benign/data.pkl", plain), ("benign/data.PKL", evil)]
+    if order == "variant-first":
+        members.reverse()
+    path = tmp_path / "case.pth"
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in members:
+            archive.writestr(name, data)
+    assert _refused(path)
+
+
+@pytest.mark.parametrize("name", ["benign/Data.pkl", "benign/data.PkL", "benign/sub.pkl", "benign/data.pkl.PKL"])
+def test_any_other_pickle_member_is_refused_whatever_its_case(tmp_path, name):
+    plain = pickle.dumps({"a": 1}, protocol=2)
+    assert _refused(_zip(tmp_path / "other.pth", {"benign/data.pkl": plain, name: plain}))
+    assert _refused(_zip(tmp_path / "alone.pth", {name: plain}) if name != "benign/data.pkl.PKL" else _zip(tmp_path / "alone.pth", {"benign/x.txt": b"1", name: plain}))
+
+
+def test_names_that_differ_only_in_case_are_a_collision(tmp_path):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        path = _zip(tmp_path / "c.pth", {"benign/data.pkl": pickle.dumps(1, protocol=2), "benign/Byteorder": b"little", "benign/byteorder": b"little"})
+    assert _refused(path)
+
+
+@pytest.mark.parametrize("other", ["../escape", "/abs/x", pytest.param("benign\\x", marks=pytest.mark.skipif(os.sep == "\\", reason="zipfile reads a backslash as a slash on Windows")), "other/x", "benign/../x", "benign//x"])
+def test_odd_member_names_are_refused(tmp_path, other):
+    path = tmp_path / "odd.pth"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("benign/data.pkl", pickle.dumps(1, protocol=2))
+        info = zipfile.ZipInfo("placeholder")
+        info.filename = other  # set after the constructor, which rewrites a backslash on Windows
+        archive.writestr(info, b"x")
+    assert _refused(path)
+
+
+def test_the_prefix_is_the_first_entries_folder(tmp_path):
+    plain = pickle.dumps({"a": 1}, protocol=2)
+    assert _refused(_zip(tmp_path / "p.pth", {"first/readme": b"x", "second/data.pkl": plain}))
+    assert checkpoint.unsafe_checkpoint(_zip(tmp_path / "ok.pth", {"first/readme": b"x", "first/data.pkl": plain})) is None
+
+
+def test_a_memo_slot_far_above_the_bound_is_refused_before_loading(tmp_path, monkeypatch):
+    # LONG_BINPUT to slot 2**31 - 1: nine bytes that would make the loader allocate gigabytes
+    nine = b"\x80\x02N\x72\xff\xff\xff\x7f."
+    assert len(nine) == 9
+    loaded = []
+    monkeypatch.setattr(checkpoint._IndexUnpickler, "load", lambda self: loaded.append(1))
+    assert _refused(_index(tmp_path / "memo.pth", nine)) and not loaded
+    ok = pickle.dumps(["x"] * 3, protocol=2)
+    assert checkpoint.unsafe_checkpoint(_index(tmp_path / "fine.pth", ok)) is None and loaded
 
 
 def test_no_index_a_misplaced_index_or_a_huge_one_is_refused(tmp_path, monkeypatch):
