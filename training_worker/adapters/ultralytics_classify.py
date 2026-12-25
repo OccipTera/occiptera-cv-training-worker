@@ -43,6 +43,7 @@ class UltralyticsClassifyAdapter(UltralyticsDetectAdapter):
     # The contract's ultralytics.classify family lists no exports yet, so this adapter supports none (as the
     # oriented-box adapter does); export_task / export_outputs are the values it will carry once it does.
     export_task = "classify"
+    predict_task = None  # not evaluated yet: its family declares no 'evaluation'
     export_outputs = ("output0",)
     # The classification tables: the single train loss and the validation loss / accuracy metrics.
     _train_losses = {"loss": "trainLoss"}

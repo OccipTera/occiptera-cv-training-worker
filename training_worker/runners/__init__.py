@@ -19,8 +19,9 @@ from training_worker import training_service as legacy
 from training_worker.runners.base import EXTERNAL_ENV_PREFIXES, ExternalRunner, ModuleRunner, Runner
 
 EXPORT_RUNNER_ID = "export"
+PREDICT_RUNNER_ID = "predict"
 
-__all__ = ["EXPORT_RUNNER_ID", "EXTERNAL_RUNNER_IDS", "ExternalRunner", "FamilyPlan", "ModuleRunner", "RUNNERS", "Runner", "UnsupportedFamilyError", "resolve_family", "runner_for"]
+__all__ = ["EXPORT_RUNNER_ID", "EXTERNAL_RUNNER_IDS", "ExternalRunner", "FamilyPlan", "ModuleRunner", "PREDICT_RUNNER_ID", "RUNNERS", "Runner", "UnsupportedFamilyError", "resolve_family", "runner_for"]
 
 def _within(path: Path, folder: Path) -> bool:
     return path == folder or folder in path.parents
@@ -140,6 +141,27 @@ def _export_runner(**kwargs) -> ExternalRunner | None:
     )
 
 
+def _predict_runner(**kwargs) -> ExternalRunner | None:
+    """The predict runner (``cvf_runners/predict/run_predict.py``), used by the model evaluation: self-contained, like the export runner.
+
+    No ``site`` folder, no import of ``training_worker`` or ``cvf_core``; it reads only the interpreter's folders and, when the
+    runner's ``site-packages`` is not under them (a connector), that folder. Unlike the export runner it uses the GPU when there is one,
+    through the same device allow-list as the other runners (no further read path). ``OCCIPLAB_MODEL_DIR`` is not passed: it has no use for it.
+    """
+    home = external_runner_home("predict", with_site=False, **kwargs)
+    if home is None:
+        return None
+    read_paths = _interpreter_folders(kwargs.get("prefix"))
+    site_packages = home.parent.parent.resolve()
+    if not any(_within(site_packages, folder) for folder in read_paths):
+        read_paths.append(site_packages)
+    if not _reads_allowed(read_paths):
+        return None
+    return ExternalRunner(
+        [sys.executable, "-I", str(home / "run_predict.py")], read_paths=[str(path) for path in read_paths], drop_env=("OCCIPLAB_MODEL_DIR",),
+    )
+
+
 # The registry: one entry per runner id the contract may name. A new external runner is one entry here.
 RUNNERS: dict[str, Runner] = {
     "ultralytics": ModuleRunner("training_worker.train_yolo", legacy.WORKER_SCRIPT),
@@ -158,6 +180,13 @@ except (RuntimeError, OSError):  # unregistered means exports fail closed; it mu
     _export = None
 if _export is not None:
     RUNNERS[EXPORT_RUNNER_ID] = _export
+# The predict runner is no family's training runner either: only the evaluation handler asks for it.
+try:
+    _predict = _predict_runner()
+except (RuntimeError, OSError):  # unregistered means evaluations fail closed; it must never stop the worker
+    _predict = None
+if _predict is not None:
+    RUNNERS[PREDICT_RUNNER_ID] = _predict
 
 
 class UnsupportedFamilyError(ValueError):
