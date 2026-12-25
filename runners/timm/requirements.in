@@ -1,0 +1,7 @@
+# timm's own libraries, installed into this runner's site folder (cvf_runners/timm/site); the worker's own environment is not changed.
+# Only timm and safetensors are listed: torch, torchvision, numpy, Pillow and PyYAML come from the worker (bundle.lock.txt), and
+# huggingface_hub is left out on purpose — timm imports it behind a try/except and this runner loads the pretrained weights from the
+# local safetensors file the worker staged, never from a hub. Regenerate the lock with:
+#   python scripts/make_timm_lock.py
+timm==1.0.32
+safetensors
