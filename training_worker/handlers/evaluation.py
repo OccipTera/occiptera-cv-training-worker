@@ -75,7 +75,10 @@ MAX_NAMES_BYTES = 256 * 1024
 MAX_RESULT_BYTES = 1024 * 1024
 MAX_SPLIT_BYTES = 32 * 1024 * 1024
 MAX_LABEL_BYTES = 1024 * 1024
-MAX_DEFAULT_FRAMES = 5000
+MAX_JSON_BYTES = 64 * 1024 * 1024  # objects.json
+MAX_LABEL_FILES = 200_000
+MAX_LABELS_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_VIDEO_BYTES = 20 * 1024 * 1024 * 1024
 WORKER_STAGES = ("predicting",)
 DEVICES = ("cpu", "cuda:0")
 RUN_ID = re.compile(r"train-[0-9a-f]{32}", re.ASCII)
@@ -83,7 +86,6 @@ VERSION_ID = re.compile(r"dsv_[0-9a-f]{12}", re.ASCII)
 SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 CONTAINER = re.compile(r"[a-z0-9][a-z0-9-]{1,62}", re.ASCII)
 WEIGHTS_ORIGINS = ("cloud", "machine")
-STAGES = ("preparing", "predicting", "scoring", "saving")
 
 
 @dataclass(frozen=True)
@@ -140,19 +142,23 @@ def run_evaluation(ctx: RunContext) -> dict:
         try:
             boundary = sandbox.prepare_run(label, data_dir, work_dir)  # Fail closed (2 of 3)
         except sandbox.SandboxUnavailableError as exc:
-            print(f"[evaluation {label}] sandbox not prepared: {exc}", flush=True)
+            print(f"[evaluation {label}] sandbox not prepared: {_clean(exc)}", flush=True)
             raise NonRetryable(refused) from exc
 
         ctx.report("preparing", 0.0)
         ctx.check_cancel()
         client = legacy_blob_client()
+        ctx.report("downloading", 0.0)
         weights = _stage_weights(client, parsed, data_dir)  # before any frame is cut: another file wastes no time
+        ctx.report("downloading", 100.0)
         ctx.check_cancel()
+        ctx.report("staging", 0.0)
         version_dir, version_names, frames, in_split = _stage_version(client, parsed, scratch_dir)
-        ctx.report("preparing", 10.0)
+        ctx.report("staging", 100.0)
         images_dir = data_dir / "images"
+        ctx.report("cutting", 0.0)
         names = _cut_frames(ctx, client, parsed, scratch_dir, frames, images_dir)
-        ctx.report("preparing", 100.0)
+        ctx.report("cutting", 100.0)
         ctx.check_cancel()
         print(f"[evaluation {label}] run={parsed.model_run_id} split={parsed.split} frames={len(frames)} of {in_split}", flush=True)
 
@@ -199,14 +205,14 @@ def run_evaluation(ctx: RunContext) -> dict:
         document = _score(parsed, version_dir, version_names, found, in_split, device, label)
         ctx.check_cancel()
 
-        ctx.report("saving", 0.0)
+        ctx.report("uploading", 0.0)
         pictures = _worst_pictures(document, images_dir, label)
         for index, data in pictures:
             _upload_package_file(client, parsed.artifact_container, keys.evaluation_frame_key(parsed.job_id, parsed.evaluation_id, index), data, FRAME_TYPE)
         raw = json.dumps(document, allow_nan=False, separators=(",", ":")).encode("utf-8")
         _upload_package_file(client, parsed.artifact_container, keys.evaluation_document_key(parsed.job_id, parsed.evaluation_id), raw, DOCUMENT_TYPE)
         print(f"[evaluation {label}] uploaded frames={len(pictures)} size={len(raw)}", flush=True)
-        ctx.report("saving", 100.0)
+        ctx.report("uploading", 100.0)
         return {
             "document": DOCUMENT_FILE,
             "frames": len(pictures),
@@ -218,8 +224,13 @@ def run_evaluation(ctx: RunContext) -> dict:
 # -- the request ------------------------------------------------------------------------------------------------------------------
 
 
+def _clean(value, limit: int = 300) -> str:
+    """Text that came from the request or from an exception, safe for one log line: printable characters only, quoted, and short."""
+    return repr("".join(c if c.isprintable() else "?" for c in str(value)[:limit]))
+
+
 def _refuse(label: str, reason: str, text: str) -> NonRetryable:
-    print(f"[evaluation {label}] refused: {reason}", flush=True)
+    print(f"[evaluation {_clean(label, 60)}] refused: {reason}", flush=True)
     return NonRetryable(text)
 
 
@@ -260,22 +271,30 @@ def check_request(ctx: RunContext) -> EvaluationRequest:
         not isinstance(n, str) or not 0 < len(n) <= MAX_CLASS_NAME or n != safe_class_label(n) for n in names
     ):
         raise _refuse(evaluation_id, "the class names are not valid", EVALUATION_FAILED)
+    from cvf_core.settings import load_worker_settings
+
+    configured = load_worker_settings().blob
+    # The containers are the worker's own, never the message's: the workload grant opens exactly these.
+    if container != configured.training_container or version_container != configured.dataset_version_container:
+        raise _refuse(evaluation_id, "a container is not the one this worker is configured for", EVALUATION_FAILED)
     video = request.get("source_video")
     if not isinstance(video, dict) or not _plain_blob(video.get("container"), video.get("key")) or not (
         video.get("etag") is None or (isinstance(video["etag"], str) and 0 < len(video["etag"]) <= 200)
     ):
         raise _refuse(evaluation_id, "the source video is not valid", VIDEO_UNAVAILABLE)
+    if video["container"] != configured.video_container:
+        raise _refuse(evaluation_id, "the source video is not in the video container", VIDEO_UNAVAILABLE)
 
     # The family and what it can do come from this worker's own contract, never from the message.
     family = load_training_contract().family(family_id)
     if family is None or family.evaluation is None or family.task != task:
-        raise _refuse(evaluation_id, f"family {family_id[:60]!r} is not evaluated", EVALUATION_UNSUPPORTED)
+        raise _refuse(evaluation_id, f"family {_clean(family_id, 60)} is not evaluated", EVALUATION_UNSUPPORTED)
     try:
         adapter_for(family_id).predict_request(
             Path("weights"), Path("images"), ["000000.jpg"], size, confidence=COLLECT_CONFIDENCE, iou=PREDICT_IOU, max_detections=MAX_DETECTIONS,
         )  # the adapter must agree with the contract
     except (PredictUnsupported, ValueError) as exc:
-        raise _refuse(evaluation_id, f"the adapter of {family_id} does not predict", EVALUATION_UNSUPPORTED) from exc
+        raise _refuse(evaluation_id, f"the adapter of {_clean(family_id, 60)} does not predict", EVALUATION_UNSUPPORTED) from exc
     try:
         expected_weights = keys.training_key(model_run_id, "models/best.pt")
         expected_prefix = keys.evaluation_prefix(ctx.job_id, evaluation_id)
@@ -329,6 +348,23 @@ def _stage_weights(client, parsed: EvaluationRequest, data_dir: Path) -> Path:
     return target
 
 
+def _bounded_download(client, container: str, key: str, target: Path, cap: int, label: str, what: str, text: str, **kwargs) -> bool:
+    """Download one blob after its size is checked against ``cap`` and check the file again once it is on disk. False when the blob is absent."""
+    size = client.get_size(container, key)
+    if size is None:
+        return False
+    if size > cap:
+        raise _refuse(label, f"{what} is larger than {cap} bytes", text)
+    try:
+        client.download(container, key, target, **kwargs)
+    except FileNotFoundError:
+        return False
+    if not target.is_file() or target.is_symlink() or target.stat().st_size > cap:
+        target.unlink(missing_ok=True)
+        raise _refuse(label, f"{what} is not acceptable once downloaded", text)
+    return True
+
+
 def _read_json(path: Path, limit: int):
     try:
         if path.is_symlink() or path.stat().st_size > limit:
@@ -370,16 +406,24 @@ def _stage_version(client, parsed: EvaluationRequest, scratch_dir: Path) -> tupl
     version_dir.mkdir(parents=True, exist_ok=True)
     container, prefix = parsed.version_container, parsed.version_prefix
     staging = StagingArea(client, load_worker_settings())
+    listed = [
+        b for b in client.list_blobs(container, f"{prefix}labels/")
+        if "/" not in str(b["name"])[len(prefix) + 7:] and str(b["name"]).endswith(".txt")
+    ]
+    if len(listed) > MAX_LABEL_FILES or sum(int(b["size"]) for b in listed) > MAX_LABELS_TOTAL_BYTES or any(int(b["size"]) > MAX_LABEL_BYTES for b in listed):
+        raise _refuse(label, "the version's labels are larger than the limits", EVALUATION_FAILED)
     staging.stage_prefix(container, f"{prefix}labels/", version_dir / "labels", include=lambda rel: "/" not in rel and rel.endswith(".txt"))
-    for name in ("objects.json", "split.json"):
-        if client.get_size(container, f"{prefix}{name}") is not None:
-            client.download(container, f"{prefix}{name}", version_dir / name)
+    staged = [p for p in (version_dir / "labels").glob("*.txt")]
+    if any(p.is_symlink() or p.stat().st_size > MAX_LABEL_BYTES for p in staged) or sum(p.stat().st_size for p in staged) > MAX_LABELS_TOTAL_BYTES:
+        raise _refuse(label, "the staged labels are larger than the limits", EVALUATION_FAILED)
+    for name, cap in (("objects.json", MAX_JSON_BYTES), ("split.json", MAX_SPLIT_BYTES)):
+        _bounded_download(client, container, f"{prefix}{name}", version_dir / name, cap, label, name, EVALUATION_FAILED)
     names = dataset_class_names(version_dir)
     version_names = [names[raw] for raw in sorted(names)]
     try:
         build_class_map(list(parsed.class_names), version_names)
     except ValueError as exc:
-        raise _refuse(label, f"the model and the version cannot be matched: {exc}", EVALUATION_FAILED) from exc
+        raise _refuse(label, f"the model and the version cannot be matched: {_clean(exc)}", EVALUATION_FAILED) from exc
     wanted = _split_frames(version_dir / "split.json", parsed.split)
     labelled = {int(path.stem) for path in (version_dir / "labels").glob("*.txt") if path.stem.isdigit()}
     frames = sorted(labelled & wanted) if wanted is not None else []
@@ -396,13 +440,18 @@ def _cut_frames(ctx: RunContext, client, parsed: EvaluationRequest, scratch_dir:
     video = parsed.source_video
     target = scratch_dir / "source-video-file"
     try:
-        client.download(video["container"], video["key"], target, etag=video.get("etag") or None)
-    except (FileNotFoundError, BlobModifiedError) as exc:
+        found = _bounded_download(
+            client, video["container"], video["key"], target, MAX_VIDEO_BYTES, label, "the source video", VIDEO_UNAVAILABLE,
+            etag=video.get("etag") or None,
+        )
+    except BlobModifiedError as exc:
         raise _refuse(label, f"the source video cannot be fetched ({type(exc).__name__})", VIDEO_UNAVAILABLE) from exc
+    if not found:
+        raise _refuse(label, "the source video cannot be fetched (missing)", VIDEO_UNAVAILABLE)
 
     def progress(done: int, total: int) -> None:
         ctx.check_cancel()
-        ctx.report("preparing", 10.0 + 90.0 * done / max(total, 1))
+        ctx.report("cutting", 100.0 * done / max(total, 1))
 
     try:
         cut_frames(target, frames, images_dir, progress)
@@ -559,7 +608,7 @@ def _score(
             image_size=parsed.image_size, metric_ids=list(parsed.metrics), device=device,
         )
     except ValueError as exc:
-        raise _refuse(label, f"the scorer refused the frames: {exc}", EVALUATION_FAILED) from exc
+        raise _refuse(label, f"the scorer refused the frames: {_clean(exc)}", EVALUATION_FAILED) from exc
 
 
 def _worst_pictures(document: dict, images_dir: Path, label: str) -> list[tuple[int, bytes]]:

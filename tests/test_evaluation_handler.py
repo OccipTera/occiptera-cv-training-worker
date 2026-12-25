@@ -157,7 +157,7 @@ def test_a_good_evaluation_scores_the_split_and_uploads_only_the_document(env):
     document = parse_evaluation_document(raw, expected)
     assert document is not None and document["frames"] == {"evaluated": 2, "inSplit": 2, "sampled": False}
     assert document["settings"]["device"] == "cpu" and document["settings"]["collectConfidence"] == 0.001
-    assert ctx.snapshot()["stage"] == "saving"
+    assert ctx.snapshot()["stage"] == "uploading"
 
 
 def test_the_runner_gets_the_weights_and_the_split_frames_and_a_request_it_can_trust_only_as_data(env):
@@ -286,6 +286,9 @@ REFUSED = [
     pytest.param({"class_names": ["car\n"]}, FAILED, id="a class name with a control character"),
     pytest.param({"class_names": ["x" * 101]}, FAILED, id="a class name that is too long"),
     pytest.param({"class_names": "car"}, FAILED, id="class names as text"),
+    pytest.param({"artifact_container": "other-container"}, FAILED, id="an artifact container that is not the worker's"),
+    pytest.param({"version_container": "other-container"}, FAILED, id="a version container that is not the worker's"),
+    pytest.param({"source_video": {"container": "other-container", "key": "1001/clip.mp4", "etag": None}}, handler.VIDEO_UNAVAILABLE, id="a video container that is not the worker's"),
     pytest.param({"artifact_container": "Training/../x"}, FAILED, id="a container that is not a name"),
     pytest.param({"source_video": {"container": "videos", "key": "../x.mp4", "etag": None}}, handler.VIDEO_UNAVAILABLE, id="a video key with a dot segment"),
     pytest.param({"source_video": None}, handler.VIDEO_UNAVAILABLE, id="no source video"),
@@ -514,7 +517,7 @@ def test_cancel_stops_the_whole_group_and_uploads_nothing(env):
     assert env.started[0]["process"].poll() is not None and env.written() == []
 
 
-def test_progress_goes_through_the_four_stages(env):
+def test_progress_goes_through_the_named_stages(env):
     stages = []
     ctx = env.context()
     real = ctx.report
@@ -526,7 +529,7 @@ def test_progress_goes_through_the_four_stages(env):
     ctx.report = spy
     handler.run_evaluation(ctx)
     ordered = [s for i, s in enumerate(stages) if i == 0 or s != stages[i - 1]]
-    assert ordered == ["preparing", "predicting", "scoring", "saving"]
+    assert ordered == ["preparing", "downloading", "staging", "cutting", "predicting", "scoring", "uploading"]
 
 
 # -- the family seam -----------------------------------------------------------------------------------------------------------------
@@ -568,3 +571,24 @@ def test_the_detect_adapter_builds_the_ultralytics_request_and_core_checks_it():
 def test_the_other_ultralytics_families_do_not_predict_yet(family):
     with pytest.raises(PredictUnsupported):
         adapter_for(family).predict_request(Path("w"), Path("i"), ["a.jpg"], 640, confidence=0.001, iou=0.7, max_detections=100)
+
+
+def test_a_video_larger_than_the_cap_is_refused_before_it_is_downloaded(env, monkeypatch):
+    monkeypatch.setattr(handler, "MAX_VIDEO_BYTES", 10)
+    with pytest.raises(NonRetryable) as refused:
+        env.run()
+    assert refused.value.safe_message == handler.VIDEO_UNAVAILABLE and "1001/clip.mp4" not in env.downloads and env.started == []
+
+
+def test_a_split_file_larger_than_the_cap_is_refused_before_it_is_downloaded(env, monkeypatch):
+    monkeypatch.setattr(handler, "MAX_SPLIT_BYTES", 2)
+    with pytest.raises(NonRetryable) as refused:
+        env.run()
+    assert refused.value.safe_message == FAILED and not any(k.endswith("split.json") for k in env.downloads) and env.started == []
+
+
+def test_text_from_the_request_is_quoted_and_printable_in_the_log(env, capsys):
+    with pytest.raises(NonRetryable):
+        env.run(evaluation_id="bad\nid\x1b[31m")
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and out.count("\n") == 1
