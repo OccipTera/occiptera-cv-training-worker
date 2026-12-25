@@ -65,6 +65,17 @@ RUN --mount=type=cache,target=/root/.cache/pip set -eu; \
     /opt/venv/bin/python -I "$R/rfdetr/run_rfdetr.py" --self-check; \
     pip check
 
+# The timm classification runner (workspace #241): the same pattern, its libraries in $R/timm/site from its own hashed lock. The self-check prints the timm
+# version; `python -c "import timm"` in the worker's own interpreter must keep failing (the runner's libraries are not the worker's).
+RUN --mount=type=cache,target=/root/.cache/pip set -eu; \
+    R=/opt/venv/lib/python3.12/site-packages/cvf_runners; \
+    pip install --no-deps --require-hashes --only-binary=:all: --target "$R/timm/site" -r /tmp/runners/timm/requirements.lock; \
+    cp /tmp/runners/timm/run_timm.py "$R/timm/"; \
+    python -m compileall -q "$R/timm"; \
+    /opt/venv/bin/python -I "$R/timm/run_timm.py" --self-check; \
+    if /opt/venv/bin/python -I -c "import timm" 2>/dev/null; then echo "timm leaked into the worker environment" >&2; exit 1; fi; \
+    pip check
+
 # The model export runner (workspace #236): a self-contained script in its own folder beside rfdetr, with no site folder, because it uses the worker's
 # environment (torch, Ultralytics, onnx, onnxruntime). The self-check imports all of them and prints their versions; it fails the build if one is missing.
 RUN set -eu; \
@@ -82,6 +93,7 @@ WORKDIR /opt
 RUN mkdir -p /opt/ultralytics-config /opt/weights \
     && python -c "from ultralytics import YOLO; [YOLO(f'{m}{suffix}.pt', task='obb' if suffix else 'detect') for m in ('yolov8n','yolov8s','yolov8m','yolo26n','yolo26s','yolo26m') for suffix in ('', '-obb')]" \
     && python -c "from ultralytics import YOLO; [YOLO(f'yolo26{s}-seg.pt', task='segment') for s in 'nsm']" \
+    && python -c "from ultralytics import YOLO; [YOLO(f'yolo26{s}-cls.pt', task='classify') for s in 'nsm']" \
     && python -c "from ultralytics.utils.checks import check_font; check_font('Arial.ttf')" \
     && mv /opt/*.pt /opt/weights/
 
@@ -90,6 +102,15 @@ RUN mkdir -p /opt/ultralytics-config /opt/weights \
 COPY --from=core /core/cvf_core/domain/catalog.yaml /tmp/catalog.yaml
 COPY scripts/bake_weights.py /tmp/bake_weights.py
 RUN python /tmp/bake_weights.py /tmp/catalog.yaml /opt/weights rfdetr-nano rfdetr-small
+
+# The timm base weights are not baked (they are fetched at the start of a run and cached). Here the three pinned files are fetched into a temporary folder only to
+# prove each loads through the runner's own load path (two classes, CPU; ViT-Small must load with custom_load False), then the folder is deleted in the same step.
+COPY scripts/check_timm_weights.py /tmp/check_timm_weights.py
+RUN set -eu; \
+    mkdir /tmp/timm-check; \
+    python /tmp/bake_weights.py /tmp/catalog.yaml /tmp/timm-check timm-efficientnet-b0 timm-convnext-tiny timm-vit-small; \
+    python /tmp/check_timm_weights.py /opt/venv/lib/python3.12/site-packages/cvf_runners/timm /tmp/timm-check; \
+    rm -rf /tmp/timm-check
 
 
 FROM ${PYTHON_IMAGE} AS runtime
