@@ -99,6 +99,7 @@ def main() -> int:
     parser.add_argument("--base-layer", required=True)
     parser.add_argument("--role-layer", required=True)
     parser.add_argument("--work", required=True)
+    parser.add_argument("--code-layer", help="the bundle's code layer folder (encrypted): a sandboxed runner must not be able to read it")
     args = parser.parse_args()
     sandbox = load_sandbox(Path(args.worker_source))
 
@@ -126,6 +127,19 @@ def main() -> int:
     print(f"exit code {code}; {len(sums)} of {count} devices printed 8.0")
     ok = ok and code == 0 and count > 0 and len(sums) == count
 
+    print("--- the predict runner (#264) from the role layer (the CUDA check is the section above)")
+    predict_script = role / "site-packages" / "cvf_runners" / "predict" / "run_predict.py"
+    if not predict_script.is_file():
+        print(f"missing: {predict_script}")
+        ok = False
+    else:
+        # the runner's own self-check imports Ultralytics, torch, OpenCV, numpy and Pillow from the role layer, in the same sandbox and
+        # grants as the GPU run above (which proves CUDA); nothing new is granted for it.
+        code, text, _ = run_in_sandbox(sandbox, "predict", {}, lambda r: [python, "-I", str(predict_script), "--self-check"], env, runs, 900)
+        print(text.strip()[-800:])
+        print(f"exit code {code}")
+        ok = ok and code == 0 and '"ultralytics"' in text
+
     print("--- network, a sibling run and a folder like the service's data folder")
     sibling_dir = runs / "sibling"
     (sibling_dir / "data").mkdir(parents=True)
@@ -143,6 +157,10 @@ def main() -> int:
         "sibling_run_file": {"kind": "read", "path": str(sibling_dir / "data" / "secret.txt")},
         "service_only_file": {"kind": "read", "path": str(work / "service-only.txt")},
     }
+    if args.code_layer:
+        code_files = sorted(p for p in Path(args.code_layer).rglob("*") if p.is_file())
+        if code_files:
+            spec["code_layer_file"] = {"kind": "read", "path": str(code_files[0])}
     try:
         code, text, runner_dir = run_in_sandbox(
             sandbox, "probe", {"probe.py": PROBE_SCRIPT, "spec.json": json.dumps(spec)},
