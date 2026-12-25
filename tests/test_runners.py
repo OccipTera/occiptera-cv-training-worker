@@ -388,6 +388,16 @@ def test_the_ultralytics_runner_keeps_its_lifecycle_events(tmp_path, monkeypatch
     assert [event for _, event, _ in seen] == ["training.started"]
 
 
+def test_the_ultralytics_runner_does_not_announce_the_end_of_the_run_itself(tmp_path, monkeypatch):
+    # The API announces it when it records the result; a second "Training finished." showed in the Output dock (#588).
+    seen = _published(monkeypatch)
+    _consume_events(tmp_path, [
+        {"curated": True, "message": "Epoch 1/1 completed in 1.0s", "percent": 100.0},
+        {"curated": True, "message": "Training completed. Results saved to: /x", "percent": 100.0},
+    ], False)
+    assert [event for _, event, _ in seen] == ["training.progress"]
+
+
 def test_a_stop_ends_the_event_loop_early(tmp_path):
     log = tmp_path / "events.jsonl"
     log.write_bytes(_lines({"epochMetrics": {"epoch": 1, "precision": 0.5}}))

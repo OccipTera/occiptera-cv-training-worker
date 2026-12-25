@@ -582,6 +582,8 @@ def main() -> None:
             )
 
         def on_val_start(trainer) -> None:  # noqa: ARG001
+            if epoch_state["done"] >= total_epochs:
+                return  # the final validation of best.pt after the last epoch is not an epoch of its own
             completed = epoch_state["done"] + 1
             _log(
                 log_file,
@@ -591,6 +593,8 @@ def main() -> None:
             )
 
         def on_val_end(trainer) -> None:  # noqa: ARG001
+            if epoch_state["done"] >= total_epochs:
+                return  # the final validation of best.pt after the last epoch is not an epoch of its own
             completed = epoch_state["done"] + 1
             _log(
                 log_file,
