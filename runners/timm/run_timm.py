@@ -49,6 +49,8 @@ MAX_LABEL = 100
 MAX_TOP_GUESSES = 3
 # The cosine decay ends at this fraction of the peak learning rate.
 END_LR_FRACTION = 0.01
+# The warm-up starts at this fraction of the peak learning rate, so no step is taken at a rate of zero.
+WARMUP_START_FRACTION = 0.01
 # The learning rate an "auto" request gets at a batch of 64, the size the contract's preset uses.
 AUTO_LR = 2.5e-4
 AUTO_LR_BATCH = 64
@@ -120,7 +122,7 @@ def check_request(request) -> dict:
     if not isinstance(names, list) or not 2 <= len(names) <= MAX_CLASSES or any(not isinstance(n, str) for n in names):
         raise RequestError(f"the request has 2 to {MAX_CLASSES} class names")
     return {
-        "arch": arch, "epochs": epochs, "batch_size": batch, "image_size": size, "lr": 1e-4 if lr == "auto" else lr,
+        "arch": arch, "epochs": epochs, "batch_size": batch, "image_size": size, "lr": lr,
         "augmentation": augmentation, "patience": patience or 0, "class_names": list(names),
         "weights": request["base_weights"], "data_dir": Path(request["local_data_dir"]), "model_dir": Path(request["local_model_dir"]),
     }
@@ -169,13 +171,13 @@ def learning_rate(lr, batch_size: int) -> float:
 
 
 def lr_factor(epoch_fraction: float, total_epochs: int) -> float:
-    """The learning-rate multiplier at a point in the run: a linear warm-up over the first epoch, then a cosine decay to 1% of the peak."""
+    """The learning-rate multiplier at a point in the run: a linear warm-up from a small non-zero start across the first epoch, then a cosine decay to 1% of the peak."""
     if total_epochs <= 1:
         return 1.0
     fraction = min(1.0, max(0.0, float(epoch_fraction)))
     warmup = 1.0 / total_epochs
     if fraction <= warmup:
-        return fraction / warmup
+        return WARMUP_START_FRACTION + (1.0 - WARMUP_START_FRACTION) * fraction / warmup
     progress = (fraction - warmup) / (1.0 - warmup)
     return END_LR_FRACTION + (1.0 - END_LR_FRACTION) * 0.5 * (1.0 + math.cos(math.pi * progress))
 
@@ -475,11 +477,12 @@ def run(request_file: str, result_file: str, events_file: str) -> int:
         best_top1, best_state, bad_epochs = -1.0, None, 0
 
         for epoch in range(1, settings["epochs"] + 1):
-            for group in optimizer.param_groups:
-                group["lr"] = peak * lr_factor((epoch - 1) / settings["epochs"], settings["epochs"])
             model.train()
             train_loss = train_seen = 0
-            for images, labels in train_loader:
+            batches = max(1, len(train_loader))
+            for step, (images, labels) in enumerate(train_loader):
+                for group in optimizer.param_groups:
+                    group["lr"] = peak * lr_factor((epoch - 1 + step / batches) / settings["epochs"], settings["epochs"])
                 images, labels = images.to(device), labels.to(device)
                 with torch.autocast(device.type, enabled=device.type == "cuda"):
                     loss = smoothing(model(images), labels)
