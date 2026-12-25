@@ -328,6 +328,7 @@ def test_a_bad_request_file_gives_a_failed_result(tmp_path):
 
 def test_a_request_whose_weights_are_not_a_safetensors_file_fails_before_timm_is_imported(tmp_path):
     request = _request()
+    request["local_model_dir"] = str(tmp_path / "model")
     request["base_weights"] = str(tmp_path / "efficientnet_b0.ra_in1k.safetensors")
     (tmp_path / "efficientnet_b0.ra_in1k.safetensors").write_bytes(b"w" * 64)
     (tmp_path / "request.json").write_text(json.dumps(request), encoding="utf-8")
