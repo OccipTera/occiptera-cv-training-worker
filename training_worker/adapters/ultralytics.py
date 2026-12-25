@@ -82,17 +82,21 @@ class UltralyticsDetectAdapter:
         else:
             args["lr0"] = learning_rate
             args["optimizer"] = "SGD"
-        augmentation = parameters.get("augmentation", "standard")
-        if augmentation == "off":
-            args.update(_AUGMENTATION_OFF)
-        elif augmentation == "light":
-            args.update(_AUGMENTATION_LIGHT)
-        elif augmentation == "strong":
-            args.update(_AUGMENTATION_STRONG)
+        args.update(self._augmentation_args(parameters.get("augmentation", "standard")))
         patience = parameters.get("patience")
         if patience is not None:
             args["patience"] = patience
         return args
+
+    def _augmentation_args(self, augmentation: str) -> dict:
+        """The framework's augmentation arguments for one augmentation level; a subclass swaps the table."""
+        if augmentation == "off":
+            return dict(_AUGMENTATION_OFF)
+        if augmentation == "light":
+            return dict(_AUGMENTATION_LIGHT)
+        if augmentation == "strong":
+            return dict(_AUGMENTATION_STRONG)
+        return {}
 
     def epoch_metrics(self, trainer) -> dict[str, float]:
         """The finished epoch's numbers keyed by contract metric id (those Ultralytics reported)."""
