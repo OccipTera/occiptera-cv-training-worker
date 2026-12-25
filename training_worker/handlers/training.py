@@ -177,6 +177,8 @@ def _run_training(ctx: RunContext) -> dict:
             crop_report = _cut_classification_pictures(request, staged, ctx, scratch_dir)
             request["images"] = "ready"
             if not runner.external:
+                request["class_names"] = list(crop_report.classes)  # the Ultralytics classify run names its classes from here
+            if not runner.external:
                 request.pop("source_video", None)  # the Ultralytics runner has nothing left to rebuild from the video
         # The training process touches no storage: it leaves the best weights here and this handler uploads them.
         model_out = work_dir / "model-out"
