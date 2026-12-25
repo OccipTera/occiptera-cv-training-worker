@@ -19,6 +19,8 @@
   The base layer folder (contains python\python.exe).
 .PARAMETER RoleLayer
   The training role layer folder (contains site-packages).
+.PARAMETER CodeLayer
+  Optional: the bundle's code layer folder. It is never granted; the check proves a sandboxed runner cannot read a file in it (ADR 0021).
 .PARAMETER ServiceAccount
   Default NT SERVICE\OccipLabConnector.
 #>
@@ -26,6 +28,7 @@
 param(
     [Parameter(Mandatory)][string]$BaseLayer,
     [Parameter(Mandatory)][string]$RoleLayer,
+    [string]$CodeLayer,
     [string]$ServiceAccount = 'NT SERVICE\OccipLabConnector'
 )
 
@@ -83,7 +86,7 @@ try {
     }
 
     $out = Join-Path $work 'result.txt'
-    $cmd = '/c ""{0}" -I "{1}" --worker-source "{2}" --base-layer "{3}" --role-layer "{4}" --work "{5}" > "{6}" 2>&1"' -f $python, (Join-Path $work 'check_windows_sandbox.py'), (Join-Path $work 'src'), $BaseLayer, $RoleLayer, $work, $out
+    $cmd = '/c ""{0}" -I "{1}" --worker-source "{2}" --base-layer "{3}" --role-layer "{4}" --work "{5}" {7}> "{6}" 2>&1"' -f $python, (Join-Path $work 'check_windows_sandbox.py'), (Join-Path $work 'src'), $BaseLayer, $RoleLayer, $work, $out, $(if ($CodeLayer) { '--code-layer "' + $CodeLayer + '" ' } else { '' })
     $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument $cmd -WorkingDirectory $work
     $principal = New-ScheduledTaskPrincipal -UserId $ServiceAccount -LogonType ServiceAccount -RunLevel Limited
     Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 30)) -Force | Out-Null
@@ -94,7 +97,7 @@ try {
 
     Write-Host ''
     Write-Host '================ PASTE EVERYTHING FROM HERE ================'
-    Write-Host "Windows: $([Environment]::OSVersion.Version)   Account: $ServiceAccount   script revision: 2"
+    Write-Host "Windows: $([Environment]::OSVersion.Version)   Account: $ServiceAccount   script revision: 3"
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { & nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader }
     if (Test-Path $out) { Get-Content $out } else { Write-Host 'No result file.'; Get-ScheduledTaskInfo -TaskName $taskName | Format-List | Out-String | Write-Host }
     Write-Host '================ TO HERE ================'

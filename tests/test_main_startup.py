@@ -8,7 +8,7 @@ from training_worker import main as worker_main
 
 def test_load_handlers_prints_nothing(capsys):
     handlers = worker_main.load_handlers()
-    assert set(handlers) == {JobKind.TRAINING_RUN, JobKind.MODEL_EXPORT}
+    assert set(handlers) == {JobKind.TRAINING_RUN, JobKind.MODEL_EXPORT, JobKind.MODEL_EVALUATE}
     assert capsys.readouterr().out == ""
 
 

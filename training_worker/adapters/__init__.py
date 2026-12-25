@@ -6,7 +6,7 @@ means the default family, Ultralytics detection.
 
 from collections.abc import Callable
 
-from training_worker.adapters.base import ExportUnsupported, TrainingAdapter
+from training_worker.adapters.base import ExportUnsupported, PredictUnsupported, TrainingAdapter
 from training_worker.adapters.ultralytics import UltralyticsDetectAdapter
 from training_worker.adapters.ultralytics_classify import UltralyticsClassifyAdapter
 from training_worker.adapters.ultralytics_obb import UltralyticsObbAdapter
@@ -16,6 +16,7 @@ __all__ = [
     "ADAPTERS",
     "DEFAULT_FAMILY",
     "ExportUnsupported",
+    "PredictUnsupported",
     "TrainingAdapter",
     "UltralyticsClassifyAdapter",
     "UltralyticsDetectAdapter",

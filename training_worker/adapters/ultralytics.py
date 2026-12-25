@@ -12,9 +12,10 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
+from cvf_core.domain.predictions import predict_request
 from cvf_core.domain.training_results import confusion_matrix_document, sample_predictions_document
 from training_worker import predictions
-from training_worker.adapters.base import ExportUnsupported
+from training_worker.adapters.base import ExportUnsupported, PredictUnsupported
 
 # The augmentation levels as Ultralytics hyperparameters. 'standard' is Ultralytics' own default,
 # so it maps to nothing; 'off' turns every augmentation argument off.
@@ -50,6 +51,19 @@ class UltralyticsDetectAdapter:
     # What the export runner compares: the model's task and the names of the ONNX outputs to check against PyTorch.
     export_task = "detect"
     export_outputs = ("output0",)
+    # What the predict runner is asked for; a family that cannot be evaluated yet sets this to None.
+    predict_task: str | None = "detect"
+
+    def predict_request(
+        self, weights: Path, image_dir: Path, images: Sequence[str], image_size: int, *, confidence: float, iou: float, max_detections: int,
+    ) -> dict:
+        """The predict runner's request: Ultralytics, one task, boxes only. Core checks every value (``ValueError`` for a bad one)."""
+        if self.predict_task is None:
+            raise PredictUnsupported(f"{self.family} cannot predict yet")
+        return predict_request(
+            predictor="ultralytics", task=self.predict_task, weights=str(weights), image_dir=str(image_dir), images=list(images),
+            image_size=image_size, confidence=confidence, iou=iou, max_detections=max_detections,
+        )
 
     def export_request(self, fmt: str, weights: Path, samples: Sequence[Path], image_size: int) -> dict:
         """The export runner's request: Ultralytics' ONNX export, FP32 at a fixed size, raw outputs (``nms=None``: no NMS in the file, no simplify), on the CPU."""

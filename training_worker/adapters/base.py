@@ -14,6 +14,10 @@ class ExportUnsupported(ValueError):  # noqa: N818 - the name the design gives i
     """The adapter's framework cannot export the family's weights to the requested format."""
 
 
+class PredictUnsupported(ValueError):  # noqa: N818 - the name the design gives it
+    """The adapter's framework cannot predict with the family's weights (the family cannot be evaluated or tried yet)."""
+
+
 class TrainingAdapter(Protocol):
     """Maps the neutral training parameters of one family onto a framework, and reads results back."""
 
@@ -43,5 +47,15 @@ class TrainingAdapter(Protocol):
 
         Pure: it reads no file. The framework code that carries it out lives in the export runner, keyed by the exporter id.
         Raises :class:`ExportUnsupported` for a format this adapter does not export to.
+        """
+        ...
+
+    def predict_request(
+        self, weights: Path, image_dir: Path, images: Sequence[str], image_size: int, *, confidence: float, iou: float, max_detections: int,
+    ) -> dict:
+        """The predict runner's request for ``images`` (plain file names inside ``image_dir``): core's ``predict_request`` with this family's ``predictor`` and ``task``.
+
+        Pure: it reads no file. The framework code that carries it out lives in the predict runner, keyed by the predictor id.
+        Raises :class:`PredictUnsupported` for a family that cannot predict.
         """
         ...

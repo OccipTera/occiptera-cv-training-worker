@@ -87,6 +87,16 @@ RUN set -eu; \
     /opt/venv/bin/python -I -c "import onnx, onnxruntime; assert 'CPUExecutionProvider' in onnxruntime.get_available_providers(); print(onnx.__version__, onnxruntime.get_available_providers())"; \
     pip check
 
+# The model evaluation runner (workspace #264): the same pattern as export, a script only, using the worker's environment (torch, Ultralytics, OpenCV, numpy, Pillow).
+# No package is added. The self-check imports them and fails the build if one is missing.
+RUN set -eu; \
+    R=/opt/venv/lib/python3.12/site-packages/cvf_runners; \
+    mkdir -p "$R/predict"; \
+    cp /tmp/runners/predict/run_predict.py "$R/predict/"; \
+    python -m compileall -q "$R/predict"; \
+    /opt/venv/bin/python -I "$R/predict/run_predict.py" --self-check; \
+    pip check
+
 # Base weights and the plotting font are fetched now so training also works offline. The worker runs
 # with /opt as its working directory and Ultralytics resolves "yolov8n.pt" relative to it.
 WORKDIR /opt

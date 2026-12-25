@@ -15,6 +15,7 @@ class UltralyticsObbAdapter(UltralyticsDetectAdapter):
     """Maps the neutral parameters of the ``ultralytics.obb`` family onto YOLO training arguments."""
 
     family = "ultralytics.obb"
+    predict_task = None  # not evaluated yet: its family declares no 'evaluation'
     # The detection tables widened with the angle loss; the ``(B)`` metrics keep their names for rotated boxes.
     _train_losses = {**UltralyticsDetectAdapter._train_losses, "angle_loss": "trainAngleLoss"}
     _validation_metrics = {**UltralyticsDetectAdapter._validation_metrics, "val/angle_loss": "valAngleLoss"}
