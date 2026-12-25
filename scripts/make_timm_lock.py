@@ -20,7 +20,8 @@ RUNNER = ROOT / "runners" / "timm"
 FORBIDDEN = re.compile(r"\b(AGPL|GPL|PML|Affero)\b", re.IGNORECASE)
 NEVER = {"huggingface-hub", "huggingface_hub"}
 # timm imports huggingface_hub behind a try/except and the runner loads the weights from a local file, so it is never installed.
-LEFT_OUT = {"huggingface-hub"}
+# huggingface-hub and the packages only it needs (the runner loads a local file and never imports the hub client)
+LEFT_OUT = {"huggingface-hub", "click", "hf-xet", "httpcore2", "httpx2", "httpx2-jsfetch", "truststore"}
 
 
 def normal(name: str) -> str:
