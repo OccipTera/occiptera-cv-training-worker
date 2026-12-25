@@ -186,7 +186,7 @@ def test_a_tampered_cached_weights_file_is_refused_before_the_runner_starts(clas
     assert caught.value.safe_message == training_handler.WEIGHTS_UNAVAILABLE
     assert not cached.exists()  # the next attempt fetches it again
     assert opener.calls == []
-    assert not [e for e in ctx.events if e.get("event") == "training.prepared"]  # nothing was staged, nothing started
+    assert not [e for e in ctx.events if e.get("event") == "training.progress"]  # the runner never started
     assert blob.get_size(settings.blob.training_container, keys.training_key(RUN_ID, "models/best.pt")) is None
 
 
@@ -222,7 +222,7 @@ def test_a_cancel_during_the_cut_ends_the_run_as_cancelled(classify_run, monkeyp
     assert not _prepared_lines(ctx)
 
 
-def test_a_view_that_cannot_be_cut_fails_the_run_with_its_plain_message_and_no_path(classify_run, monkeypatch, tmp_path):
+def test_a_view_that_cannot_be_cut_fails_the_run_with_a_fixed_message(classify_run, monkeypatch, tmp_path):
     install_classify(monkeypatch, tmp_path)
     seed, _, _ = classify_run
     from cvf_core.domain import dataset_views
@@ -235,8 +235,8 @@ def test_a_view_that_cannot_be_cut_fails_the_run_with_its_plain_message_and_no_p
     with pytest.raises(NonRetryable) as caught:
         training_handler.run_training(_context(seed()))
 
-    assert caught.value.safe_message.startswith("Could not open local source video")
-    assert str(tmp_path) not in caught.value.safe_message and "train-cls1-" not in caught.value.safe_message
+    assert caught.value.safe_message == training_handler.PICTURES_NOT_CUT
+    assert str(tmp_path) not in caught.value.safe_message
 
 
 def test_a_crop_summary_core_would_refuse_is_left_out_and_the_run_still_completes(classify_run, monkeypatch, tmp_path):

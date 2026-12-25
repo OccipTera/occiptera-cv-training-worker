@@ -174,11 +174,10 @@ def _run_training(ctx: RunContext) -> dict:
         crop_report = None
         if plan.layout == CLASSIFICATION_LAYOUT:
             # The pictures are cut here, by core, before either runner starts: a runner is handed ready folders and never the video.
-            crop_report = _cut_classification_pictures(request, staged, ctx, scratch_dir)
+            crop_report = _cut_classification_pictures(request, staged, ctx)
             request["images"] = "ready"
             if not runner.external:
                 request["class_names"] = list(crop_report.classes)  # the Ultralytics classify run names its classes from here
-            if not runner.external:
                 request.pop("source_video", None)  # the Ultralytics runner has nothing left to rebuild from the video
         # The training process touches no storage: it leaves the best weights here and this handler uploads them.
         model_out = work_dir / "model-out"
@@ -217,6 +216,9 @@ def _run_training(ctx: RunContext) -> dict:
             if runner.external:
                 # Started inside the try, so a cancel or an error right after the launcher reports still stops and cleans up.
                 runner_output = (scratch_dir / "runner-output.log").open("wb")  # what the runner prints; the worker owns it
+                if request.get("base_weights"):
+                    # The last step before the grant: a cached file that changed since it was fetched (or was planted) is caught here.
+                    _recheck_cached_weights(Path(request["base_weights"]), _pinned_sha256(request), run_id)
                 process = _start_sandboxed(
                     ctx, runner, run_id, request_file, result_file, log_file, work_dir, staged.data_dir, request, runner_output, boundary
                 )
@@ -445,8 +447,6 @@ def _stage_base_weights(request: dict, plan) -> str | None:
             Path(staged).resolve().relative_to(folder.resolve())
         except (OSError, ValueError):
             raise NonRetryable(WEIGHTS_UNAVAILABLE) from None
-        if plan.runner.external:
-            _recheck_cached_weights(Path(staged), model.weights.sha256, str(request.get("run_id")))
         return staged
     except DownloadRefused as exc:
         print(f"[training {request.get('run_id')}] base weights: {exc}", flush=True)
@@ -457,7 +457,15 @@ def _stage_base_weights(request: dict, plan) -> str | None:
         raise RuntimeError("The base weights could not be downloaded.") from exc
 
 
+PICTURES_NOT_CUT = "The pictures of the objects could not be cut from this dataset and video. Check the version and try again."
 WEIGHTS_UNAVAILABLE = "The base weights for this model are not available or did not match their checksum."
+
+
+def _pinned_sha256(request: dict) -> str:
+    model = load_catalog().training_model(request.get("modelId"))
+    if model is None or model.weights is None:
+        raise NonRetryable(WEIGHTS_UNAVAILABLE)
+    return model.weights.sha256
 
 
 def _recheck_cached_weights(path: Path, pinned: str, run_id: str) -> None:
@@ -524,11 +532,11 @@ class CropReport:
     written: int
 
 
-def _cut_classification_pictures(request: dict, staged, ctx: RunContext, scratch_dir: Path) -> CropReport:
+def _cut_classification_pictures(request: dict, staged, ctx: RunContext) -> CropReport:
     """Cut the crops of the staged ``classification-folders`` view out of the source video, report them, and return the report.
 
     Core cuts them in one pass with its own budgets (bytes, deadline, free disk space), a progress report from 5 to 9% and a
-    cancel check per frame. A refusal from the view is the run's plain failure; a cancel is the run's cancel.
+    cancel check per frame. A refusal from the view fails the run with a fixed message (the detail goes to the worker log); a cancel is the run's cancel.
     """
     from cvf_core.domain.dataset_views import materialize_view_images
     from cvf_core.domain.training_prep import dataset_class_names
@@ -547,20 +555,13 @@ def _cut_classification_pictures(request: dict, staged, ctx: RunContext, scratch
         )
     except (RuntimeError, ValueError) as exc:
         print(f"[training {request.get('run_id')}] the pictures could not be cut: {exc}", flush=True)
-        raise NonRetryable(_without_paths(str(exc), scratch_dir)) from exc
+        raise NonRetryable(PICTURES_NOT_CUT) from exc
     names = dataset_class_names(staged.version_dir)
     report = CropReport([safe_class_label(names[key]) for key in sorted(names)], details, int(written))
     line, numbers = crop_summary_message(report)
     ctx.emit({"scope": "training", "type": "log", "level": "info", "event": "training.prepared", "message": line, "data": numbers})
     ctx.report("preparing", 9.0)
     return report
-
-
-def _without_paths(message: str, scratch_dir: Path) -> str:
-    """A view's message for the user: never the run's folders, whichever way the system spells them."""
-    for spelling in {str(scratch_dir), str(scratch_dir.resolve()), scratch_dir.as_posix(), scratch_dir.resolve().as_posix()}:
-        message = message.replace(spelling, "the run's folder")
-    return message[:300]
 
 
 def _count(value) -> int:
