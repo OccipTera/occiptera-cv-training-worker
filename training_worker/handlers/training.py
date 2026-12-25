@@ -1265,6 +1265,10 @@ def _consume_log(ctx, run_id, log_file, tenant_id, tail_state, metrics, percent,
         if record is None:
             continue
         mapped = _external_event(record) if external else legacy._map_training_line(record)
+        if mapped is not None and mapped[1] == "training.completed":
+            # The API announces the end of a run itself when it records the result; a second line from here
+            # showed "Training finished." twice (#588).
+            mapped = None
         if mapped is not None and not (external and published >= MAX_EXTERNAL_EVENTS_PER_POLL):
             level, event, metadata = mapped
             tail_state["seq"] += 1

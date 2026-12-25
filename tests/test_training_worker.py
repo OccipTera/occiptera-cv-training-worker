@@ -107,6 +107,8 @@ def _run_worker(tmp_path, monkeypatch, worker_env, request, matrix=None, epochs_
                     self.callbacks["on_fit_epoch_end"](trainer)
                 # Ultralytics validates best.pt once more and reports it as one more epoch.
                 trainer.epoch = epochs_run
+                self.callbacks["on_val_start"](trainer)
+                self.callbacks["on_val_end"](trainer)
                 self.callbacks["on_fit_epoch_end"](trainer)
             self.callbacks["on_train_end"](trainer)
             return SimpleNamespace(save_dir=save_dir)
@@ -631,6 +633,8 @@ def test_results_are_written_beside_the_weights(tmp_path, monkeypatch, worker_en
     series = json.loads((out_dir / "metrics-series.json").read_text())
     # the extra report of the final validation is not a fourth epoch
     assert [p["epoch"] for p in series["epochs"]] == [1, 2, 3]
+    # nor does it log a fourth epoch (#588)
+    assert not any(item.startswith("Epoch 4/") for item in (record["message"] for record in records))
     assert series["bestEpoch"] == 3 and series["final"]["map5095"] == 0.4
     assert "boxLoss" not in series["epochs"][0]
     cm = json.loads((out_dir / "confusion-matrix.json").read_text())
