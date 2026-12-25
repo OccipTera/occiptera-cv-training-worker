@@ -150,3 +150,22 @@ def test_an_obb_run_trains_on_a_rotated_box_dataset_and_produces_the_documents(t
     (document,) = adapter.sample_predictions(trainer, ["thing"], best, tmp_path / "out")
     assert document["type"] == "sample-predictions"
     assert parse_result_document(contract, document["type"], json.dumps(document).encode()) == document
+
+
+def test_the_image_builds_the_timm_runner_and_bakes_the_classifiers_but_not_the_timm_weights():
+    text = _dockerfile().read_text(encoding="utf-8")
+    assert "runners/timm/requirements.lock" in text and "--require-hashes" in text
+    assert "run_timm.py" in text and '"$R/timm/run_timm.py" --self-check' in text
+    assert "yolo26{s}-cls.pt" in text, "the three YOLO26 classifiers are baked"
+    assert "check_timm_weights.py" in text and "rm -rf /tmp/timm-check" in text, "the timm weights are checked at build time and not kept"
+    assert "bake_weights.py /tmp/catalog.yaml /opt/weights rfdetr-nano rfdetr-small" in text and "/opt/weights timm" not in text
+
+
+def test_the_bundle_ships_the_timm_runner_in_the_role_layer():
+    import yaml
+
+    config = yaml.safe_load((ROOT / "bundle.yaml").read_text(encoding="utf-8"))
+    environments = {e["id"]: e for e in config["runnerEnvironments"]}
+    assert environments["timm"] == {"id": "timm", "lockFile": "runners/timm/requirements.lock", "to": "site-packages/cvf_runners/timm/site"}
+    assert {"from": "runners/timm/run_timm.py", "to": "site-packages/cvf_runners/timm/"} in config["extraFiles"]
+    assert "timm" not in config["codePackages"]

@@ -22,6 +22,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from cvf_core.domain.class_labels import safe_class_label
 from cvf_core.domain.training_results import (
     MAX_EPOCH_POINTS,
     downsample,
@@ -29,6 +30,7 @@ from cvf_core.domain.training_results import (
     metrics_series_document,
 )
 from training_worker.adapters import adapter_for
+from training_worker.adapters.ultralytics_classify import relabel_best_weights
 
 SHARED_MEMORY_PER_WORKER = 1024 * 1024 * 1024
 
@@ -292,6 +294,25 @@ def _dataset_summary(data_dir: Path) -> tuple[dict[str, int], int]:
     return split_images, len(class_ids)
 
 
+def _classify_dataset_summary(data_dir: Path) -> tuple[dict[str, int], int]:
+    """The classification dataset's counts: the pictures in each split and the number of class folders under train.
+
+    The handler lays the pictures out as ``train/NNN/*.jpg`` and ``val/NNN/*.jpg`` (NNN the zero-padded class id),
+    so a split's count is every picture under it and the class count is the number of class folders under ``train``.
+    """
+    split_images = {
+        split: sum(
+            1
+            for path in (data_dir / split).rglob("*")
+            if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+        )
+        for split in ("train", "val")
+    }
+    train_dir = data_dir / "train"
+    class_count = sum(1 for path in train_dir.iterdir() if path.is_dir()) if train_dir.is_dir() else 0
+    return split_images, class_count
+
+
 def _select_dataloader_workers(cpu_count: int | None, shared_memory_bytes: int) -> int:
     cpu_limit = max(0, (cpu_count or 1) - 1)
     memory_limit = max(0, shared_memory_bytes // SHARED_MEMORY_PER_WORKER)
@@ -344,7 +365,7 @@ def main() -> None:
     try:
         family = request.get("family")
         adapter = adapter_for(family)
-        if task_type not in {"detect", "segment", "obb"}:
+        if task_type not in {"detect", "segment", "obb", "classify"}:
             raise ValueError(f"Unsupported YOLO task type: {task_type}")
         weights_name = _base_weights_name(model_id, adapter.family, task_type)
         if "parameters" in request:
@@ -395,16 +416,25 @@ def main() -> None:
                 raise FileNotFoundError(f"No training data found at {container}/{input_prefix}")
         if not data_dir.is_dir():
             raise FileNotFoundError(f"Exported dataset dir not found: {data_dir}")
-        data_yaml = data_dir / "data.yaml"
-        if not data_yaml.is_file():
-            raise FileNotFoundError(f"Dataset has no data.yaml: {data_yaml}")
-        _localize_data_yaml(data_yaml, data_dir)
-        source_video = request.get("source_video")
-        if source_video:
-            _rebuild_images(source_video, data_dir, data_yaml, scratch_dir,
-                            None if source_video.get("local_path") else worker_blob_client(), log_file, run_id)
-        _log(log_file, run_id, f"Preparing training dataset from '{data_yaml}'.", curated=True)
-        split_images, class_count = _dataset_summary(data_dir)
+        data_yaml: Path | None = None
+        if task_type == "classify":
+            # The handler has already cut and labelled the pictures into train/NNN and val/NNN folders; there is no
+            # data.yaml and no source video to rebuild from.
+            if request.get("images") != "ready":
+                raise ValueError("a classification run needs the prepared pictures (images=ready)")
+            _log(log_file, run_id, f"Preparing training dataset from '{data_dir}'.", curated=True)
+            split_images, class_count = _classify_dataset_summary(data_dir)
+        else:
+            data_yaml = data_dir / "data.yaml"
+            if not data_yaml.is_file():
+                raise FileNotFoundError(f"Dataset has no data.yaml: {data_yaml}")
+            _localize_data_yaml(data_yaml, data_dir)
+            source_video = request.get("source_video")
+            if source_video:
+                _rebuild_images(source_video, data_dir, data_yaml, scratch_dir,
+                                None if source_video.get("local_path") else worker_blob_client(), log_file, run_id)
+            _log(log_file, run_id, f"Preparing training dataset from '{data_yaml}'.", curated=True)
+            split_images, class_count = _dataset_summary(data_dir)
         _log(
             log_file,
             run_id,
@@ -461,7 +491,12 @@ def main() -> None:
         progress_state = {"epoch_started": time.monotonic(), "last_batch_log": 0}
         final_metrics: dict[str, float] = {}
         mask_final: dict[str, float] = {}  # the segmentation mask metrics, kept out of the result and the epoch points
-        class_names = _class_names(data_yaml)
+        if task_type == "classify":
+            if "class_names" not in request:
+                raise ValueError("a classification run needs the class names")
+            class_names = [safe_class_label(name) for name in request["class_names"]]
+        else:
+            class_names = _class_names(data_yaml)
         epoch_points: list[dict] = []
         result_documents: list[dict] = []
         finished: dict = {}
@@ -473,24 +508,41 @@ def main() -> None:
             percent = 100.0 * min(completed, actual_total) / actual_total
             metrics = getattr(trainer, "metrics", {}) or {}
             epoch_details: dict[str, float] = {}
-            aliases = {
-                "precision": ("metrics/precision(B)",),
-                "recall": ("metrics/recall(B)",),
-                "mAP50": ("metrics/mAP50(B)",),
-                "mAP50-95": ("metrics/mAP50-95(B)",),
-                "val box loss": ("val/box_loss",),
-                "val cls loss": ("val/cls_loss",),
-                "val dfl loss": ("val/dfl_loss",),
-            }
-            for label, keys in aliases.items():
-                value = _metric_value(metrics, *keys)
-                if value is not None:
-                    epoch_details[label] = value
-            for name, value in _training_losses(trainer).items():
-                epoch_details[f"train {name}"] = value
-            for name in ("precision", "recall", "mAP50", "mAP50-95"):
-                if name in epoch_details:
-                    final_metrics[f"val_{name.replace('-', '_')}"] = epoch_details[name]
+            if task_type == "classify":
+                # A classification trainer reports one train loss and the accuracy metrics; the detection aliases
+                # (precision, recall, mAP) do not apply.
+                for name, value in _training_losses(trainer).items():
+                    epoch_details[f"train {name}"] = value
+                for label, key in (
+                    ("val loss", "val/loss"),
+                    ("top-1 accuracy", "metrics/accuracy_top1"),
+                    ("top-5 accuracy", "metrics/accuracy_top5"),
+                ):
+                    value = _metric_value(metrics, key)
+                    if value is not None:
+                        epoch_details[label] = value
+                for name, final_name in (("top-1 accuracy", "val_top1_accuracy"), ("top-5 accuracy", "val_top5_accuracy")):
+                    if name in epoch_details:
+                        final_metrics[final_name] = epoch_details[name]
+            else:
+                aliases = {
+                    "precision": ("metrics/precision(B)",),
+                    "recall": ("metrics/recall(B)",),
+                    "mAP50": ("metrics/mAP50(B)",),
+                    "mAP50-95": ("metrics/mAP50-95(B)",),
+                    "val box loss": ("val/box_loss",),
+                    "val cls loss": ("val/cls_loss",),
+                    "val dfl loss": ("val/dfl_loss",),
+                }
+                for label, keys in aliases.items():
+                    value = _metric_value(metrics, *keys)
+                    if value is not None:
+                        epoch_details[label] = value
+                for name, value in _training_losses(trainer).items():
+                    epoch_details[f"train {name}"] = value
+                for name in ("precision", "recall", "mAP50", "mAP50-95"):
+                    if name in epoch_details:
+                        final_metrics[f"val_{name.replace('-', '_')}"] = epoch_details[name]
             epoch_details.update(_learning_rates(trainer))
             mask_details: list[tuple[str, float]] = []
             if task_type == "segment":
@@ -630,7 +682,7 @@ def main() -> None:
             curated=True,
         )
         results = model.train(
-            data=str(data_yaml),
+            data=str(data_dir) if task_type == "classify" else str(data_yaml),
             project=str(model_dir),
             name=run_id,
             exist_ok=True,
@@ -657,6 +709,10 @@ def main() -> None:
                 best_pt = fallback
         if best_pt is None:
             raise RuntimeError("Training finished but no best.pt weights were produced")
+        if task_type == "classify":
+            # The handed-over weights must carry the run's own class names, not the base model's; a failure here
+            # fails the run (it is not optional).
+            relabel_best_weights(best_pt, model_dir, class_names)
 
         # Copy best weights to a stable path so the API can report one location.
         stable = model_dir / "best.pt"
@@ -685,12 +741,18 @@ def main() -> None:
             _log(log_file, run_id, f"Best checkpoint published to '{model_reference}'.", curated=True)
 
         metrics = dict(final_metrics)
-        map50 = _metric_value(results, "metrics/mAP50(B)")
-        map5095 = _metric_value(results, "metrics/mAP50-95(B)")
-        if map50 is not None:
-            metrics["val_mAP50"] = map50
-        if map5095 is not None:
-            metrics["val_mAP50_95"] = map5095
+        if task_type == "classify":
+            # A classification run has no mAP; the top-1 accuracy is the headline number.
+            top1 = _metric_value(results, "metrics/accuracy_top1")
+            if top1 is not None:
+                metrics["val_top1_accuracy"] = top1
+        else:
+            map50 = _metric_value(results, "metrics/mAP50(B)")
+            map5095 = _metric_value(results, "metrics/mAP50-95(B)")
+            if map50 is not None:
+                metrics["val_mAP50"] = map50
+            if map5095 is not None:
+                metrics["val_mAP50_95"] = map5095
         metric_summary = ", ".join(f"{name}={value:.4f}" for name, value in metrics.items())
         mask_summary_parts: list[str] = []
         if task_type == "segment":

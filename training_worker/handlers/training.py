@@ -16,7 +16,6 @@ import io
 import json
 import math
 import os
-import re
 import shutil
 import signal
 import stat
@@ -28,6 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from cvf_core.domain.catalog import load_catalog
+from cvf_core.domain.class_labels import safe_class_label
 from cvf_core.domain.model_package import (
     MANIFEST_FILE,
     MAX_METRICS,
@@ -52,27 +52,32 @@ from cvf_core.domain.training_contract import (
 )
 from cvf_core.domain.training_errors import classify_training_error
 from cvf_core.domain.training_results import (
+    CROP_SUMMARY,
     LEGACY_BOX_LOSS,
     LIVE_POINTS,
     MAX_DOCUMENT_BYTES,
     MAX_EPOCH_POINTS,
     MAX_PREDICTION_BYTES,
     SAMPLE_PREDICTIONS,
+    crop_summary_document,
     downsample,
     parse_result_document,
 )
-from cvf_core.downloads import DownloadRefused, DownloadTransportError, ensure_file
+from cvf_core.downloads import DownloadRefused, DownloadTransportError, ensure_file, file_sha256
 from cvf_core.worker.envconfig import child_env, env_str
 from cvf_core.worker.events import legacy_sink
 from cvf_core.worker.runner import Cancelled, NonRetryable, RunContext
 from training_worker import predictions, sandbox
 from training_worker import training_service as legacy
+from training_worker.checkpoint import unsafe_checkpoint
 from training_worker.runners import UnsupportedFamilyError, resolve_family
 from training_worker.train_yolo import MODEL_NOT_AVAILABLE
 
 KILL_GRACE_SECONDS = 15
 POLL_SECONDS = 1.0
 RESULTS_MANIFEST = "results.json"
+# Result documents only this worker writes, from what it measured itself: a runner's manifest entry of these types is never used.
+HANDLER_DOCUMENT_TYPES = frozenset({CROP_SUMMARY})
 # How long the training process may stay once it has written a completed result (it still draws the sample predictions).
 AFTER_RESULT_SECONDS = 180
 # The most time an external runner may take before the run is stopped and failed as non-retryable.
@@ -166,6 +171,14 @@ def _run_training(ctx: RunContext) -> dict:
         request["local_data_dir"] = str(data_dir)
         if not (request.get("source_video") or {}).get("local_path"):
             _fetch_source_video(request, scratch_dir, run_id)
+        crop_report = None
+        if plan.layout == CLASSIFICATION_LAYOUT:
+            # The pictures are cut here, by core, before either runner starts: a runner is handed ready folders and never the video.
+            crop_report = _cut_classification_pictures(request, staged, ctx)
+            request["images"] = "ready"
+            if not runner.external:
+                request["class_names"] = list(crop_report.classes)  # the Ultralytics classify run names its classes from here
+                request.pop("source_video", None)  # the Ultralytics runner has nothing left to rebuild from the video
         # The training process touches no storage: it leaves the best weights here and this handler uploads them.
         model_out = work_dir / "model-out"
         request["local_model_dir"] = str(model_out)
@@ -203,6 +216,9 @@ def _run_training(ctx: RunContext) -> dict:
             if runner.external:
                 # Started inside the try, so a cancel or an error right after the launcher reports still stops and cleans up.
                 runner_output = (scratch_dir / "runner-output.log").open("wb")  # what the runner prints; the worker owns it
+                if request.get("base_weights"):
+                    # The last step before the grant: a cached file that changed since it was fetched (or was planted) is caught here.
+                    _recheck_cached_weights(Path(request["base_weights"]), _pinned_sha256(request), run_id)
                 process = _start_sandboxed(
                     ctx, runner, run_id, request_file, result_file, log_file, work_dir, staged.data_dir, request, runner_output, boundary
                 )
@@ -265,6 +281,7 @@ def _run_training(ctx: RunContext) -> dict:
                 _check_external_weights(weights, run_id)
             weights_path = _publish_weights(request, run_id, {"bestWeightsFile": str(weights)} if weights else {}, model_out)
             uploaded = _publish_results(request, run_id, model_out)
+            uploaded += _publish_handler_documents(request, run_id, _crop_summary_documents(crop_report, run_id))
             _publish_package(request, run_id, plan, contract, staged, weights_path, result, scratch_dir)
             container = str(request.get("artifact_container") or request.get("data_container") or "")
             return {
@@ -292,7 +309,9 @@ RUNNER_NOT_STOPPED = "The training run could not be stopped cleanly and was fail
 SANDBOX_APPLIED_SECONDS = sandbox.APPLIED_SECONDS
 UNSUPPORTED_FAMILY = "This worker cannot train that model family. Update the training component, or choose another model."
 # The views whose builder reads the frame size (the version's manifest.json): a run cannot read that file everywhere.
-FRAME_SIZE_LAYOUTS = ("yolo-polygons", "yolo-obb", "coco-boxes")
+FRAME_SIZE_LAYOUTS = ("yolo-polygons", "yolo-obb", "coco-boxes", "classification-folders")
+# The view whose pictures the handler cuts itself, before either runner starts.
+CLASSIFICATION_LAYOUT = "classification-folders"
 
 
 def _event_metric_ids(contract, family_id: str) -> tuple[str, ...]:
@@ -438,7 +457,32 @@ def _stage_base_weights(request: dict, plan) -> str | None:
         raise RuntimeError("The base weights could not be downloaded.") from exc
 
 
+PICTURES_NOT_CUT = "The pictures of the objects could not be cut from this dataset and video. Check the version and try again."
 WEIGHTS_UNAVAILABLE = "The base weights for this model are not available or did not match their checksum."
+
+
+def _pinned_sha256(request: dict) -> str:
+    model = load_catalog().training_model(request.get("modelId"))
+    if model is None or model.weights is None:
+        raise NonRetryable(WEIGHTS_UNAVAILABLE)
+    return model.weights.sha256
+
+
+def _recheck_cached_weights(path: Path, pinned: str, run_id: str) -> None:
+    """A file found on disk is only trusted when it still hashes to its pin: a third-party runner is about to be granted it.
+
+    ``ensure_file`` checks a download once, when it arrives; a cache that changed since (or was planted) is caught here. The
+    file is removed so the next attempt fetches it again.
+    """
+    try:
+        matches = file_sha256(path).lower() == str(pinned).lower()
+    except OSError:
+        matches = False
+    if not matches:
+        print(f"[training {run_id}] base weights: the cached file does not match its pinned checksum and was removed", flush=True)
+        with contextlib.suppress(OSError):
+            path.unlink()
+        raise NonRetryable(WEIGHTS_UNAVAILABLE)
 
 
 def _prepare_external_request(request: dict, plan, contract, staged, scratch_dir: Path, ctx: RunContext) -> dict:
@@ -446,15 +490,16 @@ def _prepare_external_request(request: dict, plan, contract, staged, scratch_dir
     from cvf_core.domain.dataset_views import materialize_view_images
     from cvf_core.domain.training_prep import dataset_class_names
 
-    video = (request.get("source_video") or {}).get("local_path")
-    if not video:
-        raise NonRetryable("The run has no source video to cut the images from.")
+    if plan.layout != CLASSIFICATION_LAYOUT:  # the classification pictures were cut before this point, by the handler
+        video = (request.get("source_video") or {}).get("local_path")
+        if not video:
+            raise NonRetryable("The run has no source video to cut the images from.")
 
-    def progress(done: int, total: int) -> None:
-        ctx.report("preparing", 5.0 + 4.0 * done / max(total, 1))
-        ctx.check_cancel()
+        def progress(done: int, total: int) -> None:
+            ctx.report("preparing", 5.0 + 4.0 * done / max(total, 1))
+            ctx.check_cancel()
 
-    materialize_view_images(plan.layout, staged.data_dir, Path(video), progress)
+        materialize_view_images(plan.layout, staged.data_dir, Path(video), progress)
     try:
         parameters = validate_parameters(
             contract, plan.family, resolve_parameters(contract, plan.family, None, request.get("parameters"))[0]
@@ -469,12 +514,119 @@ def _prepare_external_request(request: dict, plan, contract, staged, scratch_dir
             local_model_dir=str(request["local_model_dir"]),
             images="ready",
             parameters=parameters,
-            class_names=[names[key] for key in sorted(names)],
+            # Names are a user's text and go to third-party code: for classification each is cleaned the way the result documents clean it.
+            class_names=[safe_class_label(names[key]) if plan.task == "classify" else names[key] for key in sorted(names)],
             base_weights=request.get("base_weights"),
         )
     except ValueError as exc:
         print(f"[training {request['run_id']}] the request is not valid: {exc}", flush=True)
         raise NonRetryable("The training settings for this run are not valid.") from exc
+
+
+@dataclass(frozen=True)
+class CropReport:
+    """What the handler knows of a classification run's pictures: the class names (cleaned, in class-id order), core's report and the count cut."""
+
+    classes: list[str]
+    details: dict
+    written: int
+
+
+def _cut_classification_pictures(request: dict, staged, ctx: RunContext) -> CropReport:
+    """Cut the crops of the staged ``classification-folders`` view out of the source video, report them, and return the report.
+
+    Core cuts them in one pass with its own budgets (bytes, deadline, free disk space), a progress report from 5 to 9% and a
+    cancel check per frame. A refusal from the view fails the run with a fixed message (the detail goes to the worker log); a cancel is the run's cancel.
+    """
+    from cvf_core.domain.dataset_views import materialize_view_images
+    from cvf_core.domain.training_prep import dataset_class_names
+
+    video = (request.get("source_video") or {}).get("local_path")
+    details = getattr(staged.summary, "details", None)
+    if not video or not isinstance(details, dict):
+        raise NonRetryable("The run has no source video to cut the images from.")
+
+    def progress(done: int, total: int) -> None:
+        ctx.report("preparing", 5.0 + 4.0 * done / max(total, 1))
+
+    try:
+        written = materialize_view_images(
+            CLASSIFICATION_LAYOUT, staged.data_dir, Path(video), progress, check_cancel=ctx.check_cancel,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"[training {request.get('run_id')}] the pictures could not be cut: {exc}", flush=True)
+        raise NonRetryable(PICTURES_NOT_CUT) from exc
+    names = dataset_class_names(staged.version_dir)
+    report = CropReport([safe_class_label(names[key]) for key in sorted(names)], details, int(written))
+    line, numbers = crop_summary_message(report)
+    ctx.emit({"scope": "training", "type": "log", "level": "info", "event": "training.prepared", "message": line, "data": numbers})
+    ctx.report("preparing", 9.0)
+    return report
+
+
+def _count(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _plural(count: int, one: str, many: str) -> str:
+    return f"{count:,} {one if count == 1 else many}"
+
+
+def crop_summary_message(report: CropReport) -> tuple[str, dict[str, int]]:
+    """The one log line about the pictures cut, with the numbers the screen can render.
+
+    Class names come from a user's dataset: they go through ``safe_class_label`` (no line break, no control or direction
+    character, at most 100 characters), so the sentence stays one line.
+    """
+    details = report.details
+    padding = details.get("padding")
+    percent = round(padding * 100) if isinstance(padding, (int, float)) and not isinstance(padding, bool) and math.isfinite(padding) else 0
+    shape = details.get("shape") if details.get("shape") == "square" else "square"
+    parts = [f"Cut {_plural(report.written, 'object picture', 'object pictures')} ({percent}% padding, {shape})."]
+    skipped = details.get("skipped") if isinstance(details.get("skipped"), dict) else {}
+    too_small, degenerate, no_object = (_count(skipped.get(key)) for key in ("tooSmall", "degenerate", "noObject"))
+    min_side = _count(details.get("minSide"))
+    if too_small:
+        parts.append(f"{_plural(too_small, 'box was', 'boxes were')} under {min_side} px and skipped.")
+    if degenerate:
+        parts.append(f"{_plural(degenerate, 'box', 'boxes')} had no usable size and {'was' if degenerate == 1 else 'were'} skipped.")
+    if no_object:
+        parts.append(f"{_plural(no_object, 'box', 'boxes')} belonged to no tracked object and {'was' if no_object == 1 else 'were'} skipped.")
+    rows = [row for row in details.get("perClass", []) if isinstance(row, dict)] if isinstance(details.get("perClass"), list) else []
+    train_objects, val_objects = sum(_count(row.get("trainObjects")) for row in rows), sum(_count(row.get("valObjects")) for row in rows)
+    parts.append(f"Split by object: {_plural(train_objects, 'object', 'objects')} for training, {val_objects:,} for validation.")
+    thinned = _count(details.get("thinned"))
+    if thinned:
+        parts.append(f"{_plural(thinned, 'picture was', 'pictures were')} left out to keep each object to {_count(details.get('maxPerObject')):,} at most.")
+    without = [i for i in details.get("classesWithoutValidation", []) if isinstance(i, int) and not isinstance(i, bool)] if isinstance(
+        details.get("classesWithoutValidation"), list
+    ) else []
+    if without:
+        names = [safe_class_label(report.classes[i]) if 0 <= i < len(report.classes) else "?" for i in without[:5]]
+        more = len(without) - len(names)
+        listed = ", ".join(names) + (f" and {more:,} more" if more else "")
+        parts.append(f"{_plural(len(without), 'class has', 'classes have')} no validation pictures: {listed}.")
+    numbers = {
+        "pictures": report.written, "tooSmall": too_small, "degenerate": degenerate, "noObject": no_object,
+        "trainObjects": train_objects, "valObjects": val_objects, "classesWithoutValidation": len(without),
+    }
+    return " ".join(parts), numbers
+
+
+def _crop_summary_documents(report: CropReport | None, run_id: str) -> dict[str, bytes]:
+    """The ``crop-summary`` document, made here from core's report once the runner has ended and its output has been checked.
+
+    It is never read from the runner: a ``crop-summary`` the runner lists is dropped by ``_publish_results``. A report core
+    would refuse leaves the document out; it does not fail a run whose weights are ready.
+    """
+    if report is None:
+        return {}
+    try:
+        document = crop_summary_document(report.classes, report.details)
+    except ValueError as exc:
+        print(f"[training {run_id}] the crop summary was left out: {exc}", flush=True)
+        return {}
+    return {CROP_SUMMARY: json.dumps(document).encode("utf-8")}
 
 
 NO_LABELS = (
@@ -709,47 +861,6 @@ MAX_EXTERNAL_WEIGHTS_BYTES = 1024 ** 3
 _ZIP_MAGIC = b"PK\x03\x04"
 
 
-# What a torch.save checkpoint of tensors, plain dicts and lists may name: nothing else is imported when it is loaded.
-_ALLOWED_GLOBALS = {
-    ("collections", "OrderedDict"), ("torch._utils", "_rebuild_tensor_v2"), ("torch._utils", "_rebuild_parameter"),
-    ("torch", "Size"), ("torch", "device"),
-}
-_STORAGE = re.compile(r"torch\.(Float|Double|Half|BFloat16|Long|Int|Short|Char|Byte|Bool|Complex(Float|Double))Storage")
-
-
-def _unsafe_pickle(path: Path) -> str | None:
-    """None when every pickle in the zip names only the globals a tensor checkpoint needs; otherwise the reason (what ``weights_only`` would refuse)."""
-    import pickletools
-    import zipfile
-
-    try:
-        with zipfile.ZipFile(path) as archive:
-            members = [m for m in archive.infolist() if m.filename.endswith(".pkl")]
-            if not members or sum(m.file_size for m in members) > 64 * 1024 * 1024:
-                return "the weights file holds no checkpoint, or its index is too large"
-            for member in members:
-                strings: list[str] = []
-                for opcode, argument, _ in pickletools.genops(archive.read(member)):
-                    if opcode.name in ("SHORT_BINUNICODE", "BINUNICODE", "UNICODE", "BINUNICODE8"):
-                        strings.append(str(argument))
-                        continue
-                    elif opcode.name == "STACK_GLOBAL":
-                        module, name = strings[-2:] if len(strings) >= 2 else ("", "")
-                    elif opcode.name in ("GLOBAL", "INST"):
-                        module, _, name = str(argument).replace(" ", ".").rpartition(".")
-                    elif opcode.name in ("OBJ", "BUILD", "NEWOBJ", "NEWOBJ_EX", "EXT1", "EXT2", "EXT4"):
-                        if opcode.name.startswith("EXT"):
-                            return "the weights file names an extension object"
-                        continue
-                    else:
-                        continue
-                    if (module, name) not in _ALLOWED_GLOBALS and not _STORAGE.fullmatch(f"{module}.{name}"):
-                        return "the weights file would run code when loaded"
-    except (OSError, ValueError, zipfile.BadZipFile, IndexError, MemoryError):
-        return "the weights file is not a readable checkpoint"
-    return None
-
-
 def _check_external_weights(path, run_id: str) -> None:
     """An external runner's weights file is third-party output that users download: a zip archive (what ``torch.save`` writes) of at most 1 GiB."""
     reason = None
@@ -763,7 +874,7 @@ def _check_external_weights(path, run_id: str) -> None:
                 if stream.read(4) != _ZIP_MAGIC:
                     reason = "the weights file is not a zip archive"
             if reason is None:
-                reason = _unsafe_pickle(Path(path))
+                reason = unsafe_checkpoint(Path(path))
     except OSError:
         reason = "the weights file cannot be read"
     if reason:
@@ -837,6 +948,11 @@ def _package_metrics(contract, family_id: str, result) -> dict[str, float]:
     return kept
 
 
+def _package_class_names(plan, names: dict[int, str]) -> dict[int, str]:
+    """The class names the package states: a classification model's are cleaned like the documents' (a user's text, shown to others)."""
+    return {key: safe_class_label(value) for key, value in names.items()} if plan.task == "classify" else names
+
+
 def _publish_package(request: dict, run_id: str, plan, contract, staged, weights_path: Path | None, result, scratch_dir: Path) -> None:
     """Write the run's model package: its licence files, then ``model.json`` last. A failure fails the run.
 
@@ -885,7 +1001,7 @@ def _publish_package(request: dict, run_id: str, plan, contract, staged, weights
             task=plan.task,
             weights_file=artifact.weights_file,
             weights_format=artifact.format,
-            class_names=model_class_names(dataset_class_names(staged.version_dir)),
+            class_names=model_class_names(_package_class_names(plan, dataset_class_names(staged.version_dir))),
             input_size=parameters["imageSize"],
             metrics=_package_metrics(contract, plan.family, result),
             job_id=str(request["dataset_job_id"]),
@@ -911,6 +1027,9 @@ def legacy_blob_client():
 def _publish_results(request: dict, run_id: str, out_dir: Path) -> list[str]:
     """Upload the result documents the training process listed in its manifest; return the types uploaded.
 
+    A manifest entry of a type in ``HANDLER_DOCUMENT_TYPES`` is always dropped: those documents are made by this worker
+    (``_publish_handler_documents``), never by a runner.
+
     The manifest and the documents are data from the training process (on a user's machine, from anyone):
     each file is read from ``out_dir`` only, checked by core's ``parse_result_document`` and written to the
     key the run id and the type dictate. The images the sample predictions list are uploaded before their document.
@@ -935,6 +1054,8 @@ def _publish_results(request: dict, run_id: str, out_dir: Path) -> list[str]:
         for entry in entries:
             doc_type = entry.type
             path = entry.file
+            if doc_type in HANDLER_DOCUMENT_TYPES:
+                continue
             try:
                 if path.parent != root or path in links:
                     raise ValueError("the document is not a plain file of the output folder")
@@ -951,6 +1072,38 @@ def _publish_results(request: dict, run_id: str, out_dir: Path) -> list[str]:
                 continue
             uploaded.append(doc_type)
     except Exception as exc:  # noqa: BLE001 - a result document never fails a run whose weights are published
+        print(f"[training {run_id}] result documents left out: {type(exc).__name__}", flush=True)
+    return uploaded
+
+
+def _publish_handler_documents(request: dict, run_id: str, documents: dict[str, bytes]) -> list[str]:
+    """Upload the documents this worker made itself (type -> JSON bytes), each checked by core's parser first; return the types uploaded.
+
+    Like the runner's documents, one that fails any step is logged and left out, and never fails a run whose weights are published.
+    """
+    from cvf_core.blob import StagingArea, keys
+    from cvf_core.settings import load_worker_settings
+
+    uploaded: list[str] = []
+    container = str(request.get("artifact_container") or request.get("data_container") or "")
+    if not container or not documents:
+        return uploaded
+    try:
+        contract = load_training_contract()
+        staging = StagingArea(legacy_blob_client(), load_worker_settings())
+        for doc_type, body in documents.items():
+            try:
+                if parse_result_document(contract, doc_type, body) is None:
+                    raise ValueError("the document does not fit its type")
+                with tempfile.TemporaryDirectory(prefix="document-") as folder:
+                    path = Path(folder) / f"{doc_type}.json"
+                    path.write_bytes(body)
+                    staging.publish_file(container, keys.training_results_key(run_id, doc_type), path)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[training {run_id}] result document {str(doc_type)[:40]!r} left out: {type(exc).__name__}", flush=True)
+                continue
+            uploaded.append(doc_type)
+    except Exception as exc:  # noqa: BLE001
         print(f"[training {run_id}] result documents left out: {type(exc).__name__}", flush=True)
     return uploaded
 

@@ -144,3 +144,36 @@ def install_stub(
     monkeypatch.setenv("OCCIPLAB_MODEL_DIR", str(tmp_path / "models"))
     monkeypatch.setattr(training_handler, "POLL_SECONDS", 0.05)
     return opener
+
+
+CLASSIFY_MODEL = "timm-efficientnet-b0"
+CLASSIFY_WEIGHTS = "efficientnet_b0.ra_in1k.safetensors"
+
+
+def install_classify(monkeypatch, tmp_path, *, content: bytes = WEIGHTS_BYTES):
+    """The shipped ``timm.classify`` family, whose runner id ``timm`` runs the stub; its pinned digest is the one of ``content``.
+
+    Returns the opener that serves the base weights. The family, its layout and the catalogue entry are the shipped ones.
+    """
+    from cvf_core.domain.catalog import parse_catalog
+    from cvf_core.domain.training_contract import load_training_contract
+
+    contract = load_training_contract()
+    data = yaml.safe_load(CATALOG_PATH.read_text(encoding="utf-8"))
+    for model in data["training_models"]:
+        if model["id"] == CLASSIFY_MODEL:
+            model["weights"]["sha256"] = hashlib.sha256(WEIGHTS_BYTES).hexdigest()
+    catalog = parse_catalog(yaml.safe_dump(data), contract)
+    opener = FakeOpener(content)
+    monkeypatch.setattr(training_handler, "load_training_contract", lambda: contract)
+    monkeypatch.setattr(training_handler, "load_catalog", lambda: catalog)
+    monkeypatch.setattr(training_handler, "ensure_file", partial(core_ensure_file, opener=opener))
+    code_dir = tmp_path / "stub-code"
+    code_dir.mkdir(exist_ok=True)
+    shutil.copy2(STUB_PATH, code_dir / STUB_PATH.name)
+    monkeypatch.setitem(runners.RUNNERS, "timm", ExternalRunner([sys.executable, "-I", str(code_dir / STUB_PATH.name)], read_paths=[code_dir]))
+    if not sys.platform.startswith("linux"):
+        install_unconfined(monkeypatch)
+    monkeypatch.setenv("OCCIPLAB_MODEL_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(training_handler, "POLL_SECONDS", 0.05)
+    return opener

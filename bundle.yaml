@@ -7,16 +7,19 @@ python: "3.12"
 lockFile: bundle.lock.txt
 torch: { version: "2.13.0", vision: "0.28.0", cuda: "13.0" }
 codePackages: [training_worker, cvf_core]
-# No model weights are shipped: the YOLO base weights (yolov8n/s/m, yolo26n/s/m, detect and -obb, and yolo26n/s/m-seg for segmentation) and the plotting font (Arial.ttf)
-# are not in the bundle yet; where they come from at run time is an open question for the lead.
+# No model weights are shipped: the YOLO base weights (yolov8n/s/m, yolo26n/s/m, detect and -obb, yolo26n/s/m-seg for segmentation and yolo26n/s/m-cls for
+# classification), the timm base weights (fetched at the start of a run) and the plotting font (Arial.ttf) are not in the bundle yet; where they come from at run time is an open question for the lead.
 # Every install of this role is hash-checked and wheels-only (bundle.lock.txt carries the hashes).
 requireHashes: true
 # The RF-DETR runner: its libraries in their own folder of the role layer, beside its script; PyTorch and the rest come from the base layer and the
 # worker's own packages. Nothing of it is in the code layer (a sandboxed runner is never granted that).
 runnerEnvironments:
   - {id: rfdetr, lockFile: runners/rfdetr/requirements.lock, to: site-packages/cvf_runners/rfdetr/site}
+  - {id: timm, lockFile: runners/timm/requirements.lock, to: site-packages/cvf_runners/timm/site}
 extraFiles:
   - {from: runners/__init__.py, to: site-packages/cvf_runners/}
   - {from: runners/rfdetr/run_rfdetr.py, to: site-packages/cvf_runners/rfdetr/}
+  # The timm classification runner (workspace #241): the script; its libraries are the timm environment above.
+  - {from: runners/timm/run_timm.py, to: site-packages/cvf_runners/timm/}
   # The export runner (workspace #236): a script only; it uses the base layer's torch and the role layer's Ultralytics, onnx and onnxruntime (bundle.lock.txt).
   - {from: runners/export/run_export.py, to: site-packages/cvf_runners/export/}

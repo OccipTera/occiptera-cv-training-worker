@@ -415,10 +415,10 @@ def test_the_task_gate_accepts_segment_and_refuses_anything_else(
     assert result["status"] == "completed" and exit_code is None
 
     _, result, _, exit_code = _run_worker(
-        tmp_path / "classify", monkeypatch, worker_env, _worker_request(worker_env, "train-gate-classify", task="classify")
+        tmp_path / "pose", monkeypatch, worker_env, _worker_request(worker_env, "train-gate-pose", task="pose")
     )
     assert result["status"] == "failed" and exit_code == 1
-    assert "Unsupported YOLO task type: classify" in result["error"]
+    assert "Unsupported YOLO task type: pose" in result["error"]
 
 
 def test_worker_preserves_aborted_message_for_missing_dataset(
