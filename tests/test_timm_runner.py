@@ -172,7 +172,7 @@ def test_an_explicit_learning_rate_is_used_as_it_stands(lr):
 
 
 def test_the_schedule_warms_up_over_the_first_epoch_and_decays_cosinely_to_one_percent():
-    assert runner.lr_factor(0.0, 10) == 0.0
+    assert runner.lr_factor(0.0, 10) == pytest.approx(runner.WARMUP_START_FRACTION)  # small, but never zero
     assert runner.lr_factor(0.1, 10) == pytest.approx(1.0)  # the end of the warm-up epoch
     # after the warm-up the multiplier follows a cosine of the progress through the rest of the run
     assert runner.lr_factor(0.55, 10) == pytest.approx(runner.END_LR_FRACTION + (1 - runner.END_LR_FRACTION) * 0.5)
@@ -183,6 +183,20 @@ def test_the_schedule_warms_up_over_the_first_epoch_and_decays_cosinely_to_one_p
     assert factors[2] == pytest.approx(1.0)  # the peak is reached at the end of the warm-up epoch (1/50 of the run)
     assert factors[-1] == pytest.approx(runner.END_LR_FRACTION)
     assert all(later <= earlier for earlier, later in zip(factors[2:], factors[3:]))  # the cosine part only falls
+
+
+def test_no_batch_of_a_five_epoch_run_trains_at_a_learning_rate_of_zero():
+    epochs, batches = 5, 20
+    factors = [runner.lr_factor((epoch + step / batches) / epochs, epochs) for epoch in range(epochs) for step in range(batches)]
+    assert min(factors) > 0.0
+    assert factors[0] == pytest.approx(runner.WARMUP_START_FRACTION)
+    assert all(later >= earlier for earlier, later in zip(factors[:batches], factors[1:batches]))  # the first epoch only rises
+
+
+def test_an_auto_learning_rate_stays_auto_through_the_request_and_scales_with_the_batch():
+    settings = runner.check_request(_request(batchSize=128))
+    assert settings["lr"] == "auto"
+    assert runner.learning_rate(settings["lr"], settings["batch_size"]) == pytest.approx(5e-4)
 
 
 @pytest.mark.parametrize("augmentation, expected", [
