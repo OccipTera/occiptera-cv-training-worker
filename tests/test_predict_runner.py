@@ -236,3 +236,26 @@ def test_the_real_runner_writes_one_line_per_picture_that_core_reads(tmp_path):
     assert [(found[n]["width"], found[n]["height"]) for n in names] == [(320, 240), (320, 260), (320, 280)]
     events = [json.loads(line) for line in (work / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     assert events[-1]["percent"] == 99.0 and {e["message"] for e in events} == {"predicting"}
+
+
+def test_self_check_without_a_home(tmp_path):
+    """Sandboxed on Windows the run has no home folder; the self-check must still import Ultralytics (#637)."""
+    import os
+    import subprocess
+
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name in ("cv2", "numpy", "PIL"):
+        (stubs / f"{name}.py").write_text("")
+    (stubs / "torch.py").write_text("__version__ = '0'\n")
+    (stubs / "ultralytics.py").write_text(
+        "import os\n"
+        "if not os.environ.get('YOLO_CONFIG_DIR'):\n    raise RuntimeError('Could not determine home directory.')\n"
+        "__version__ = '0'\n"
+    )
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", "C:\\Windows"), "TEMP": str(tmp), "PYTHONPATH": str(stubs)}
+    done = subprocess.run([sys.executable, str(SCRIPT), "--self-check"], env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["ultralytics"] == "0"
