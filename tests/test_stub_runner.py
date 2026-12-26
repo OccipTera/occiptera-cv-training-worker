@@ -150,6 +150,8 @@ def test_the_runner_gets_a_ready_coco_dataset_and_a_request_of_local_paths(run, 
     scratch = Path(body["local_data_dir"]).parent
     assert Path(seen["kwargs"]["cwd"]) == scratch / "runner" and Path(body["local_model_dir"]) == scratch / "runner" / "model-out"
     assert seen["kwargs"]["env"]["TMPDIR"] == str(scratch / "runner" / "tmp") and seen["kwargs"]["env"]["HOME"] == str(scratch / "runner" / "home")
+    # Windows reads USERPROFILE, not HOME, for Path.home() (#637)
+    assert seen["kwargs"]["env"]["USERPROFILE"] == str(scratch / "runner" / "home")
     # no container, key, tenant or video reference reaches the runner
     text = json.dumps(body)
     assert "source-videos" not in text and "tenant" not in text and request["artifact_key"] not in text

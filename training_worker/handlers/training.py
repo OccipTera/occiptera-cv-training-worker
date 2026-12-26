@@ -338,6 +338,7 @@ def _start_sandboxed(ctx, runner, run_id: str, request_file, result_file, log_fi
     for name in ("TMPDIR", "TMP", "TEMP"):
         env[name] = str(work_dir / "tmp")
     env["HOME"] = str(work_dir / "home")
+    env["USERPROFILE"] = str(work_dir / "home")  # Windows: Path.home() reads this, not HOME
     refused = SANDBOX_UNAVAILABLE_CONNECTOR if env_str("OCCIPLAB_RUN_DIR") else SANDBOX_UNAVAILABLE
     begun = time.monotonic()
     try:

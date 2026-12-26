@@ -263,6 +263,8 @@ def use_own_site_packages(script: Path | None = None) -> None:
 def main(argv: list[str]) -> int:
     use_own_site_packages()
     if argv[1:] == ["--self-check"]:
+        # Ultralytics looks for a home folder on import; a sandboxed run may have none, so give it a writable settings folder.
+        os.environ.setdefault("YOLO_CONFIG_DIR", os.path.join(os.environ.get("TEMP") or os.environ.get("TMPDIR") or ".", "yolo-config"))
         import cv2  # noqa: F401
         import numpy  # noqa: F401
         import PIL  # noqa: F401
