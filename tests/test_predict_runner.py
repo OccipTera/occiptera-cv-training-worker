@@ -249,8 +249,8 @@ def test_self_check_without_a_home(tmp_path):
         (stubs / f"{name}.py").write_text("")
     (stubs / "torch.py").write_text("__version__ = '0'\n")
     (stubs / "ultralytics.py").write_text(
-        "import os\nfrom pathlib import Path\n"
-        "if not os.environ.get('YOLO_CONFIG_DIR'):\n    Path.home()\n"
+        "import os\n"
+        "if not os.environ.get('YOLO_CONFIG_DIR'):\n    raise RuntimeError('Could not determine home directory.')\n"
         "__version__ = '0'\n"
     )
     tmp = tmp_path / "tmp"
